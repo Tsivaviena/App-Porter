@@ -1,0 +1,6 @@
+{
+  "name": "MioPort Studio",
+  "description": "Extracteur atomique d'APK système et moteur de portage croisé MIO Kitchen vers Magisk et ROM cible, avec paquet Linux .deb prêt pour GitHub Actions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

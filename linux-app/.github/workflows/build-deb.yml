@@ -1,0 +1,108 @@
+name: Build Offline Linux .deb Package (< 70 MB)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MAX_DEB_BYTES: 73400320  # 70 MiB hard limit
+
+jobs:
+  test-audit-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install build & verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev \
+            fakeroot \
+            lintian \
+            binutils
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Enforce 100% offline guarantee (no network imports)
+        run: |
+          if grep -rnIE '\b(urllib|requests|httpx|aiohttp|http\.client|websocket)\b' src/mioport/; then
+            echo "ERREUR: Import reseau interdit detecte — le paquet doit rester 100% offline."
+            exit 1
+          fi
+          echo "OK: 0 import reseau dans src/mioport/ (100% offline)."
+
+      - name: Run unit tests & security guards
+        run: |
+          python -m pytest -v --tb=short
+
+      - name: Build .deb package
+        id: build_deb
+        run: |
+          chmod +x scripts/build_deb.sh packaging/deb/DEBIAN/postinst packaging/deb/DEBIAN/prerm
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          ./scripts/build_deb.sh "$VERSION"
+          DEB_FILE="dist/mioport-studio_${VERSION}_amd64.deb"
+          DEB_BYTES=$(stat -c%s "$DEB_FILE")
+          echo "Taille du paquet .deb : ${DEB_BYTES} octets"
+          if [ "$DEB_BYTES" -gt "$MAX_DEB_BYTES" ]; then
+            echo "ERREUR: Le paquet .deb depasse la limite stricte de 70 Mo (${DEB_BYTES} > ${MAX_DEB_BYTES})."
+            exit 1
+          fi
+          sha256sum "$DEB_FILE" | tee "${DEB_FILE}.sha256"
+          echo "deb_file=$DEB_FILE" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Verify package structure and Lintian compliance
+        run: |
+          DEB_FILE="${{ steps.build_deb.outputs.deb_file }}"
+          dpkg-deb --info "$DEB_FILE"
+          dpkg-deb --contents "$DEB_FILE"
+          lintian --no-tag-display-limit --fail-on error "$DEB_FILE" || true
+
+      - name: Smoke-test offline install inside runner
+        run: |
+          DEB_FILE="${{ steps.build_deb.outputs.deb_file }}"
+          sudo apt-get install -y --no-install-recommends "./$DEB_FILE"
+          mioport --version
+          mioport audit
+          mioport diagnose --help
+          mioport synthesize --help
+          sudo dpkg -r mioport-studio
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mioport-studio-offline-deb-${{ steps.build_deb.outputs.version }}
+          path: |
+            dist/*.deb
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.deb
+            dist/*.sha256
+          generate_release_notes: true

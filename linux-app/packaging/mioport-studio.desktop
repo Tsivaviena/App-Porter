@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MioPort Studio
+GenericName=Android ROM APK Extractor & Porter
+Comment=Extracteur atomique d'APK systeme et portage croise MIO Kitchen vers Magisk et ROM cible
+Exec=/usr/bin/mioport-gui
+Icon=mioport-studio
+Terminal=false
+Categories=Development;Utility;System;
+Keywords=android;apk;magisk;miokitchen;rom;porting;
+StartupNotify=true

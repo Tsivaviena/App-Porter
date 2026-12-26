@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mioport-studio"
+version = "1.0.0"
+description = "Extracteur atomique d'APK systeme et moteur de portage croise MIO Kitchen vers Magisk et ROM cible."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "MioPort Studio Maintainers" }]
+dependencies = [
+    "PyQt6>=6.6.0",
+    "pyelftools>=0.31",
+    "lxml>=5.2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+mioport = "mioport.cli:main"
+mioport-gui = "mioport.gui:launch"
+
+[tool.setuptools.packages.find]
+where = ["src"]

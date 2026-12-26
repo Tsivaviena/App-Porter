@@ -1,0 +1,16 @@
+Package: mioport-studio
+Version: @VERSION@
+Section: devel
+Priority: optional
+Architecture: amd64
+Maintainer: MioPort Studio Maintainers <maintainers@example.org>
+Depends: python3 (>= 3.11), python3-pyqt6, python3-lxml, binutils, zip, unzip
+Description: 100% offline MIO Kitchen APK extractor, environment diagnostic, and porter
+ MioPort Studio extracts Android system APKs, external mandatory dependencies
+ (ELF DT_NEEDED, Java framework JARs, privapp-permissions XML, sysconfig,
+ public.libraries.txt, RRO overlays, VINTF HAL entries, init scripts, build.prop
+ keys, and SELinux labels), runs a full 6-domain diagnostic against a target
+ unpacked ROM, synthesizes missing companion helper files, and emits either a
+ flashable Magisk module or an atomic direct target ROM patch with rollback.
+ .
+ Operates 100% offline with zero network calls and stays strictly under 70 MB.

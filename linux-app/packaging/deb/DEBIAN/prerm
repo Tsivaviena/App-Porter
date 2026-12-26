@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+rm -rf /opt/mioport-studio/__pycache__ 2>/dev/null || true
+
+exit 0
