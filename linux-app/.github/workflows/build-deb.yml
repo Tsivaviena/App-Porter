@@ -100,7 +100,12 @@ jobs:
           mioport audit
           mioport diagnose --help
           mioport synthesize --help
-          QT_QPA_PLATFORM=offscreen python3 -c "import sys; sys.path.insert(0, '/opt/mioport-studio/vendor'); from PyQt6.QtWidgets import QApplication; app = QApplication([]); print('PYQT6_OFFSCREEN_OK')"
+
+      - name: Smoke-test bundled PyQt6 GUI runtime (headless runner EGL/X11 libs)
+        run: |
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+          QT_QPA_PLATFORM=offscreen PYTHONPATH="/opt/mioport-studio/src:/opt/mioport-studio/vendor" \
+            python3 -c "from PyQt6.QtWidgets import QApplication; import mioport.gui; app = QApplication([]); print('PYQT6_OFFSCREEN_OK')"
           sudo dpkg -r mioport-studio
 
       - name: Upload .deb artifact

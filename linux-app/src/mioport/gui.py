@@ -36,8 +36,9 @@ def launch() -> None:
         )
     except ImportError as exc:
         print(
-            "Interface graphique indisponible (PyQt6 absent sur cette machine).\n"
-            "Utilisez la ligne de commande : mioport --help",
+            f"Interface graphique indisponible : {exc}\n"
+            "Sur un systeme minimal/serveur sans bibliotheques graphiques, installez libegl1 libgl1 libxkbcommon0 libxcb-cursor0.\n"
+            "Vous pouvez toujours utiliser la ligne de commande : mioport --help",
             file=sys.stderr,
         )
         raise SystemExit(1) from exc

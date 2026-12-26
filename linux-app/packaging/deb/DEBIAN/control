@@ -5,7 +5,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: MioPort Studio Maintainers <maintainers@example.org>
 Depends: python3 (>= 3.11)
-Recommends: binutils, zip, unzip, libgl1, libxkbcommon0, libxcb-cursor0, libxcb-xinerama0, libxcb-icccm4, libxcb-keysyms1, libxcb-shape0, libdbus-1-3, libfontconfig1
+Recommends: binutils, zip, unzip, libegl1, libgl1, libxkbcommon0, libxcb-cursor0, libxcb-xinerama0, libxcb-icccm4, libxcb-keysyms1, libxcb-shape0, libdbus-1-3, libfontconfig1
 Description: Self-contained 100% offline MIO Kitchen APK extractor, diagnostic, and porter
  MioPort Studio extracts Android system APKs and all external mandatory dependencies
  (pure-Python AXML AndroidManifest parser, ABI-aware 32/64-bit ELF DT_NEEDED BFS
