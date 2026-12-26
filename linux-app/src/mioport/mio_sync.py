@@ -13,11 +13,17 @@ KNOWN_PARTITIONS = [
     "product",
     "vendor",
     "odm",
+    "system_dlkm",
+    "vendor_dlkm",
+    "odm_dlkm",
     "my_product",
     "my_stock",
     "my_heytap",
     "my_region",
     "my_engineering",
+    "my_bigball",
+    "my_carrier",
+    "my_manifest",
     "mi_ext",
 ]
 
@@ -49,6 +55,18 @@ def parse_fs_config(text: str) -> dict[str, FsConfigEntry]:
     return entries
 
 
+def lookup_fs_config(fs_config: dict[str, FsConfigEntry], rel_path: str) -> Optional[FsConfigEntry]:
+    """Resolve fs_config entry across direct and SAR (system/system/...) keys."""
+    clean = rel_path.lstrip("/")
+    if clean in fs_config:
+        return fs_config[clean]
+    if clean.startswith("system/"):
+        sar_key = f"system/{clean}"
+        if sar_key in fs_config:
+            return fs_config[sar_key]
+    return None
+
+
 def parse_file_contexts(text: str) -> list[FileContextEntry]:
     entries: list[FileContextEntry] = []
     for raw_line in text.splitlines():
@@ -72,8 +90,10 @@ def resolve_selinux_context(
                 return entry.context
         except re.error:
             continue
-    if candidate.startswith("/vendor/"):
+    if candidate.startswith(("/vendor/", "/odm/")):
         return "u:object_r:vendor_file:s0"
+    if "/etc/permissions/" in candidate or "/etc/sysconfig/" in candidate:
+        return "u:object_r:system_file:s0"
     return "u:object_r:system_file:s0"
 
 
@@ -95,15 +115,19 @@ def load_mio_project(root: Path) -> MioProject:
 
     if config_dir.is_dir():
         for cfg in sorted(config_dir.glob("*_fs_config")):
-            fs_config.update(parse_fs_config(cfg.read_text(encoding="utf-8", errors="replace")))
+            if cfg.is_file() and not cfg.is_symlink():
+                fs_config.update(parse_fs_config(cfg.read_text(encoding="utf-8", errors="replace")))
         for ctx in sorted(config_dir.glob("*_file_contexts")):
-            file_contexts.extend(
-                parse_file_contexts(ctx.read_text(encoding="utf-8", errors="replace"))
-            )
+            if ctx.is_file() and not ctx.is_symlink():
+                file_contexts.extend(
+                    parse_file_contexts(ctx.read_text(encoding="utf-8", errors="replace"))
+                )
         parts_info_file = config_dir / "parts_info"
-        if parts_info_file.is_file():
+        if parts_info_file.is_file() and not parts_info_file.is_symlink():
             try:
-                parts_info = json.loads(parts_info_file.read_text(encoding="utf-8"))
+                loaded = json.loads(parts_info_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    parts_info = {str(k): str(v) for k, v in loaded.items()}
             except json.JSONDecodeError:
                 pass
 

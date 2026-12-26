@@ -85,7 +85,8 @@ def collect_apex_names(project: MioProject) -> list[str]:
 
 def collect_vintf_interfaces(project: MioProject) -> list[str]:
     interfaces: list[str] = []
-    rx = re.compile(r"<name>([^<]+)</name>")
+    hal_block_rx = re.compile(r"<hal\b[^>]*>(.*?)</hal>", re.DOTALL | re.IGNORECASE)
+    name_rx = re.compile(r"<name>\s*([^<\s]+)\s*</name>", re.IGNORECASE)
     for part in ("vendor", "system_ext", "system", "product", "odm"):
         if part not in project.partitions:
             continue
@@ -95,9 +96,10 @@ def collect_vintf_interfaces(project: MioProject) -> list[str]:
         for xml in sorted(vintf_dir.rglob("*.xml")):
             if xml.is_file() and not xml.is_symlink():
                 text = xml.read_text(encoding="utf-8", errors="replace")
-                for match in rx.findall(text):
-                    if match not in interfaces:
-                        interfaces.append(match)
+                for block in hal_block_rx.findall(text):
+                    for match in name_rx.findall(block):
+                        if match not in interfaces:
+                            interfaces.append(match)
     return sorted(interfaces)
 
 

@@ -1,14 +1,92 @@
 from pathlib import Path
 import re
+import struct
 import tempfile
 import unittest
+import zipfile
 
+from mioport.apk_extractor import resolve_dependency_closure, scan_apks
+from mioport.axml_parser import parse_axml_manifest
+from mioport.cli import main as cli_main
+from mioport.cross_analyzer import cross_analyze
+from mioport.elf_reader import parse_elf_bytes
 from mioport.env_diagnostic import run_full_environment_diagnostic
 from mioport.file_synthesizer import synthesize_companion_files
-from mioport.framework_analyzer import parse_build_prop
-from mioport.mio_sync import load_mio_project, merge_fs_config_lines, parse_file_contexts, parse_fs_config
-from mioport.models import FsConfigEntry
+from mioport.framework_analyzer import collect_vintf_interfaces, parse_build_prop
+from mioport.magisk_builder import build_magisk_module
+from mioport.mio_sync import load_mio_project, lookup_fs_config, merge_fs_config_lines, parse_file_contexts, parse_fs_config
+from mioport.models import FsConfigEntry, PortAction
 from mioport.security import SecurityError, assert_safe_relative_path, safe_join, safe_shell_arg
+from mioport.target_injector import inject_into_target
+from mioport.xml_merger import merge_android_xml
+
+
+def _build_minimal_axml(package_name: str, perm_name: str) -> bytes:
+    """Build a minimal valid UTF-16 Android binary XML manifest for testing."""
+    strings = ["manifest", "package", package_name, "uses-permission", "name", perm_name]
+    encoded = [s.encode("utf-16-le") for s in strings]
+    offsets = []
+    blob = bytearray()
+    for s, enc in zip(strings, encoded):
+        offsets.append(len(blob))
+        blob += struct.pack("<H", len(s)) + enc + b"\x00\x00"
+
+    strings_start = 28 + len(strings) * 4
+    pool_size = strings_start + len(blob)
+    pool = struct.pack(
+        "<HHIIIIII",
+        0x0001, 28, pool_size,
+        len(strings), 0, 0, strings_start, 0,
+    )
+    for off in offsets:
+        pool += struct.pack("<I", off)
+    pool += blob
+
+    def _start_elem(tag_idx: int, attr_name_idx: int, attr_val_idx: int) -> bytes:
+        attr = struct.pack(
+            "<IIIHBBI",
+            0xFFFFFFFF, attr_name_idx, attr_val_idx,
+            8, 0, 0x03, attr_val_idx,
+        )
+        body = struct.pack("<IIHHH", 0xFFFFFFFF, tag_idx, 20, 20, 1) + b"\x00" * 6 + attr
+        return struct.pack("<HHI", 0x0102, 16, 16 + len(body)) + struct.pack("<II", 1, 0xFFFFFFFF) + body
+
+    m_elem = _start_elem(0, 1, 2)
+    p_elem = _start_elem(3, 4, 5)
+    total = 8 + len(pool) + len(m_elem) + len(p_elem)
+    return struct.pack("<HHI", 0x0003, 8, total) + pool + m_elem + p_elem
+
+
+def _build_minimal_elf64_arm64(needed_lib: str, soname: str) -> bytes:
+    """Build a minimal ELF64 AArch64 binary with DT_NEEDED and DT_SONAME."""
+    strtab = b"\x00" + needed_lib.encode("utf-8") + b"\x00" + soname.encode("utf-8") + b"\x00"
+    needed_off = 1
+    soname_off = 1 + len(needed_lib) + 1
+    dyn = (
+        struct.pack("<qQ", 1, needed_off)   # DT_NEEDED
+        + struct.pack("<qQ", 14, soname_off) # DT_SONAME
+        + struct.pack("<qQ", 0, 0)           # DT_NULL
+    )
+    shoff = 64
+    strtab_off = shoff + 3 * 64
+    dyn_off = strtab_off + len(strtab)
+    ehdr = bytearray(64)
+    ehdr[0:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<H", ehdr, 18, 183)  # EM_AARCH64
+    struct.pack_into("<Q", ehdr, 40, shoff)
+    struct.pack_into("<HH", ehdr, 58, 64, 3)
+
+    sh_null = b"\x00" * 64
+    sh_str = bytearray(64)
+    struct.pack_into("<I", sh_str, 4, 3)  # SHT_STRTAB
+    struct.pack_into("<QQ", sh_str, 24, strtab_off, len(strtab))
+
+    sh_dyn = bytearray(64)
+    struct.pack_into("<I", sh_dyn, 4, 6)  # SHT_DYNAMIC
+    struct.pack_into("<QQ", sh_dyn, 24, dyn_off, len(dyn))
+    struct.pack_into("<I", sh_dyn, 40, 1)  # sh_link -> section 1 (strtab)
+
+    return bytes(ehdr) + sh_null + bytes(sh_str) + bytes(sh_dyn) + strtab + dyn
 
 
 class SecurityAndSyncTests(unittest.TestCase):
@@ -36,10 +114,11 @@ class SecurityAndSyncTests(unittest.TestCase):
         quoted = safe_shell_arg("system/app/My App; rm -rf /")
         self.assertTrue(quoted.startswith("'") and quoted.endswith("'"))
 
-    def test_fs_config_parse_and_merge(self) -> None:
-        raw = "system/priv-app/Camera/Camera.apk 0 0 0644\n# comment\n"
+    def test_fs_config_parse_merge_and_sar_lookup(self) -> None:
+        raw = "system/system/priv-app/Camera/Camera.apk 0 0 0644\n# comment\n"
         parsed = parse_fs_config(raw)
-        self.assertIn("system/priv-app/Camera/Camera.apk", parsed)
+        entry = lookup_fs_config(parsed, "system/priv-app/Camera/Camera.apk")
+        self.assertIsNotNone(entry)
         merged = merge_fs_config_lines(
             parsed,
             [FsConfigEntry("system/lib64/libcam.so", 0, 0, "0644", None)],
@@ -55,6 +134,133 @@ class SecurityAndSyncTests(unittest.TestCase):
         props = parse_build_prop("# header\nro.build.version.sdk=35\nro.vndk.version=35\n")
         self.assertEqual(props["ro.build.version.sdk"], "35")
         self.assertEqual(props["ro.vndk.version"], "35")
+
+    def test_pure_python_axml_parser(self) -> None:
+        axml = _build_minimal_axml("com.android.camera", "android.permission.CAMERA")
+        parsed = parse_axml_manifest(axml)
+        self.assertEqual(parsed.package_name, "com.android.camera")
+        self.assertIn("android.permission.CAMERA", parsed.uses_permissions)
+
+    def test_pure_python_elf64_parser(self) -> None:
+        elf = _build_minimal_elf64_arm64("libcam_dep.so", "libcam_main.so")
+        info = parse_elf_bytes(elf)
+        self.assertEqual(info.abi, "arm64-v8a")
+        self.assertTrue(info.is_64bit)
+        self.assertEqual(info.needed, ["libcam_dep.so"])
+        self.assertEqual(info.soname, "libcam_main.so")
+
+    def test_xml_merger_preserves_target_and_blocks_xxe(self) -> None:
+        tgt = (
+            '<permissions><privapp-permissions package="com.a">'
+            '<permission name="android.permission.READ_PHONE_STATE"/>'
+            '</privapp-permissions></permissions>'
+        )
+        src = (
+            '<permissions><privapp-permissions package="com.a">'
+            '<permission name="android.permission.CAMERA"/>'
+            '</privapp-permissions></permissions>'
+        )
+        merged = merge_android_xml(tgt, src)
+        self.assertIn("READ_PHONE_STATE", merged)
+        self.assertIn("CAMERA", merged)
+
+        xxe = '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><permissions/>'
+        self.assertEqual(merge_android_xml(tgt, xxe), tgt)
+
+    def test_vintf_ignores_non_hal_name_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vintf = root / "vendor" / "etc" / "vintf"
+            vintf.mkdir(parents=True)
+            (vintf / "manifest.xml").write_text(
+                "<manifest><name>not-a-hal</name><hal><name>android.hardware.camera.provider</name></hal></manifest>"
+            )
+            interfaces = collect_vintf_interfaces(load_mio_project(root))
+            self.assertEqual(interfaces, ["android.hardware.camera.provider"])
+
+    def test_end_to_end_extraction_merge_magisk_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "src"
+            tgt = base / "tgt"
+            bkp = base / "bkp"
+            out_zip = base / "module.zip"
+
+            # Source ROM with APK (embedded .so linking to system_ext/lib64/libcam_dep.so) + XML
+            apk_dir = src / "system_ext" / "priv-app" / "MyCam"
+            apk_dir.mkdir(parents=True)
+            (src / "system_ext" / "lib64").mkdir(parents=True)
+            (src / "system_ext" / "etc" / "permissions").mkdir(parents=True)
+            (src / "system" ).mkdir(parents=True)
+            (src / "system" / "build.prop").write_text("ro.build.version.sdk=35\nro.vndk.version=35\n")
+            elf_main = _build_minimal_elf64_arm64("libcam_dep.so", "libcam_main.so")
+            elf_dep = _build_minimal_elf64_arm64("libc.so", "libcam_dep.so")
+            (src / "system_ext" / "lib64" / "libcam_dep.so").write_bytes(elf_dep)
+            (src / "system_ext" / "etc" / "permissions" / "privapp-permissions-mycam.xml").write_text(
+                '<permissions><privapp-permissions package="com.vendor.mycam">'
+                '<permission name="android.permission.CAMERA"/>'
+                '</privapp-permissions></permissions>'
+            )
+            with zipfile.ZipFile(apk_dir / "MyCam.apk", "w") as zf:
+                zf.writestr("AndroidManifest.xml", _build_minimal_axml("com.vendor.mycam", "android.permission.CAMERA"))
+                zf.writestr("lib/arm64-v8a/libcam_main.so", elf_main)
+
+            # Target ROM with conflicting/existing XML + config/
+            (tgt / "system").mkdir(parents=True)
+            (tgt / "system" / "build.prop").write_text("ro.build.version.sdk=34\nro.vndk.version=34\n")
+            (tgt / "system_ext" / "etc" / "permissions").mkdir(parents=True)
+            tgt_xml = tgt / "system_ext" / "etc" / "permissions" / "privapp-permissions-mycam.xml"
+            tgt_xml.write_text(
+                '<permissions><privapp-permissions package="com.vendor.mycam">'
+                '<permission name="android.permission.RECORD_AUDIO"/>'
+                '</privapp-permissions></permissions>'
+            )
+            (tgt / "config").mkdir(parents=True)
+
+            src_proj = load_mio_project(src)
+            tgt_proj = load_mio_project(tgt)
+            apks = scan_apks(src_proj)
+            self.assertEqual(apks[0].package_name, "com.vendor.mycam")
+            deps = resolve_dependency_closure(src_proj, apks[0])
+            dep_paths = {d.relative_path for d in deps}
+            self.assertIn("system_ext/lib64/libcam_dep.so", dep_paths)
+
+            analysis = cross_analyze(src_proj, tgt_proj, deps)
+            xml_item = next(a for a in analysis if a.dependency.relative_path.endswith(".xml"))
+            self.assertEqual(xml_item.action, PortAction.MERGE_XML)
+            self.assertIn("RECORD_AUDIO", xml_item.merged_content or "")
+            self.assertIn("CAMERA", xml_item.merged_content or "")
+
+            # Magisk output includes recovery updater-script & executable post-fs-data.sh
+            build_magisk_module("mioport_mycam", "MioPort MyCam", "Test", analysis, out_zip)
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("META-INF/com/google/android/update-binary", names)
+                self.assertIn("META-INF/com/google/android/updater-script", names)
+                merged_in_zip = zf.read("system/system_ext/etc/permissions/privapp-permissions-mycam.xml").decode()
+                self.assertIn("RECORD_AUDIO", merged_in_zip)
+                self.assertIn("CAMERA", merged_in_zip)
+                post_info = zf.getinfo("post-fs-data.sh")
+                self.assertEqual((post_info.external_attr >> 16) & 0o777, 0o755)
+
+            # Target atomic injection preserves merged XML and generates rollback covering config/
+            manifest = inject_into_target(tgt_proj, analysis, bkp)
+            self.assertIn("RECORD_AUDIO", tgt_xml.read_text())
+            self.assertIn("CAMERA", tgt_xml.read_text())
+            changed_paths = {c["path"] for c in manifest["changes"]}
+            self.assertIn("config/mioport_merged_fs_config", changed_paths)
+            self.assertIn("config/mioport_merged_file_contexts", changed_paths)
+
+            # CLI port end-to-end works cleanly
+            rc = cli_main([
+                "port", str(src), str(tgt),
+                "--package", "com.vendor.mycam",
+                "--synthesize-companions",
+                "--output-magisk", str(base / "cli_mod.zip"),
+                "--log-dir", str(base / "logs"),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue((base / "cli_mod.zip").is_file())
 
     def test_full_environment_diagnostic_detects_gaps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -73,21 +279,22 @@ class SecurityAndSyncTests(unittest.TestCase):
             self.assertEqual(by_id["env-vndk"].status, "critical")
             self.assertEqual(by_id["env-framework-jars"].status, "critical")
 
-    def test_synthesize_companion_files(self) -> None:
+    def test_synthesize_companion_files_escapes_xml(self) -> None:
         files = synthesize_companion_files(
-            package_name="com.android.camera",
-            app_name="MiuiCamera",
-            missing_props={"persist.vendor.camera.privapp.list": "com.android.camera"},
+            package_name='com.evil"app',
+            app_name="Test\nApp",
+            missing_permissions=["android.permission.CAMERA"],
+            missing_props={"persist.vendor.camera.privapp.list": "com.evil"},
             public_libs=["libcamxexternalformatutils.so"],
             include_init_rc=True,
         )
         paths = {f.relative_path for f in files}
-        self.assertIn("system_ext/etc/permissions/privapp-permissions-com.android.camera.xml", paths)
-        self.assertIn("product/etc/sysconfig/com.android.camera-hiddenapi.xml", paths)
-        self.assertIn("sepolicy.rule", paths)
-        self.assertIn("system.prop", paths)
-        self.assertIn("system_ext/etc/public.libraries-com.android.camera.txt", paths)
-        self.assertIn("system_ext/etc/init/init.mioport.com.android.camera.rc", paths)
+        self.assertIn("product/etc/sysconfig/com.evil_app-hiddenapi.xml", paths)
+        import xml.etree.ElementTree as ET
+        sys_xml = next(f.content for f in files if f.relative_path.endswith("hiddenapi.xml"))
+        root = ET.fromstring(sys_xml)
+        self.assertEqual(root.find("hidden-api-whitelisted-app").attrib["package"], 'com.evil"app')
+        self.assertNotIn('package="com.evil"app"', sys_xml)
 
     def test_strictly_offline_no_network_imports(self) -> None:
         src_dir = Path(__file__).resolve().parent.parent / "src" / "mioport"

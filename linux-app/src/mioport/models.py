@@ -59,11 +59,15 @@ class ApkEntry:
     sha256: str
     version_name: str = ""
     version_code: int = 0
+    min_sdk: int = 0
+    target_sdk: int = 0
     abis: list[str] = field(default_factory=list)
+    uses_permissions: list[str] = field(default_factory=list)
     uses_libraries: list[str] = field(default_factory=list)
     uses_native_libraries: list[str] = field(default_factory=list)
     has_oat: bool = False
     shared_user_id: Optional[str] = None
+    overlay_target_package: Optional[str] = None
 
 
 @dataclass
@@ -92,6 +96,7 @@ class CrossAnalysisItem:
     reason: str
     source_path: Optional[Path] = None
     target_path: Optional[Path] = None
+    merged_content: Optional[str] = None
 
 
 @dataclass

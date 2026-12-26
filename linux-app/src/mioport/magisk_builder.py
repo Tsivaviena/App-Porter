@@ -2,12 +2,44 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import zipfile
 from pathlib import Path
 
 from .file_synthesizer import CompanionFile
-from .models import CrossAnalysisItem, PortAction
+from .models import CrossAnalysisItem, DependencyKind, PortAction
 from .security import assert_safe_relative_path, safe_shell_arg
+
+_OCTAL_MODE_RE = re.compile(r"^[0-7]{3,4}$")
+
+_UPDATE_BINARY = """#!/sbin/sh
+OUTFD=$2
+ZIPFILE=$3
+ui_print() { echo "ui_print $1" >&"$OUTFD"; echo "ui_print" >&"$OUTFD"; }
+if [ -f /data/adb/magisk/util_functions.sh ]; then
+  . /data/adb/magisk/util_functions.sh
+  install_module
+  exit 0
+fi
+ui_print "! Magisk util_functions.sh introuvable — installez depuis l'application Magisk."
+exit 1
+"""
+
+
+def _clean_prop_line(value: str) -> str:
+    return value.replace("\r", " ").replace("\n", " ").replace("\x00", "").strip()
+
+
+def _safe_mode(mode: str | None) -> str:
+    return mode if (mode and _OCTAL_MODE_RE.match(mode)) else "0644"
+
+
+def _write_exec(zf: zipfile.ZipFile, name: str, content: str) -> None:
+    info = zipfile.ZipInfo(name)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 3  # Unix
+    info.external_attr = 0o100755 << 16
+    zf.writestr(info, content.encode("utf-8"))
 
 
 def build_magisk_module(
@@ -18,24 +50,26 @@ def build_magisk_module(
     output_zip: Path,
     companion_files: list[CompanionFile] | None = None,
 ) -> Path:
-    """Create a flashable offline Magisk module ZIP with companion files and SHA256SUMS."""
+    """Create a flashable offline Magisk module ZIP (App + Recovery ready) with merged XMLs and SHA256SUMS."""
     output_zip.parent.mkdir(parents=True, exist_ok=True)
-    safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in module_id)
+    safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in module_id).strip("_") or "mioport_module"
 
     module_prop = (
         f"id={safe_id}\n"
-        f"name={module_name}\n"
+        f"name={_clean_prop_line(module_name)}\n"
         f"version=v1.1.0\n"
         f"versionCode=110\n"
-        f"author={author}\n"
+        f"author={_clean_prop_line(author)}\n"
         f"description=Portage atomique offline genere par MioPort Studio\n"
     )
 
     customize_lines = [
         "SKIPUNZIP=0",
-        "ui_print \"- Installation du module MioPort Studio\"",
-        "set_perm_recursive \"$MODPATH/system\" 0 0 0755 0644",
+        'ui_print "- Installation du module MioPort Studio"',
+        'set_perm_recursive "$MODPATH/system" 0 0 0755 0644',
     ]
+    replace_dirs: list[str] = []
+    sepolicy_seen: set[str] = set()
     sepolicy_lines = ["# Regles generees par MioPort Studio"]
     manifest_entries = []
     sha_lines = []
@@ -43,6 +77,8 @@ def build_magisk_module(
 
     with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("module.prop", module_prop)
+        zf.writestr("META-INF/com/google/android/updater-script", "#MAGISK\n")
+        _write_exec(zf, "META-INF/com/google/android/update-binary", _UPDATE_BINARY)
 
         for item in analysis:
             if item.action in (
@@ -51,39 +87,55 @@ def build_magisk_module(
                 PortAction.CONFLICT_VENDOR,
             ):
                 continue
-            if item.source_path is None or not item.source_path.is_file():
-                continue
 
             clean_rel = assert_safe_relative_path(item.dependency.relative_path)
             zip_rel = clean_rel if clean_rel.startswith("system/") else f"system/{clean_rel}"
 
-            data = item.source_path.read_bytes()
+            if item.action == PortAction.MERGE_XML and item.merged_content is not None:
+                data = item.merged_content.encode("utf-8")
+                digest = hashlib.sha256(data).hexdigest()
+                action_label = "merge_xml"
+            else:
+                if item.source_path is None or not item.source_path.is_file():
+                    continue
+                data = item.source_path.read_bytes()
+                digest = hashlib.sha256(data).hexdigest()
+                action_label = item.action.value
+
+            if item.dependency.kind == DependencyKind.APK and item.action == PortAction.REPLACE_SYSTEM_ONLY:
+                parent_dir = "/" + str(Path(zip_rel).parent).replace("\\", "/")
+                if parent_dir not in replace_dirs:
+                    replace_dirs.append(parent_dir)
+
             zf.writestr(zip_rel, data)
             written_paths.add(zip_rel)
-            sha_lines.append(f"{item.dependency.sha256}  {zip_rel}")
+            sha_lines.append(f"{digest}  {zip_rel}")
 
-            mode = item.dependency.fs_config.mode if item.dependency.fs_config else "0644"
-            uid = item.dependency.fs_config.uid if item.dependency.fs_config else 0
-            gid = item.dependency.fs_config.gid if item.dependency.fs_config else 0
+            mode = _safe_mode(item.dependency.fs_config.mode if item.dependency.fs_config else "0644")
+            uid = int(item.dependency.fs_config.uid) if item.dependency.fs_config else 0
+            gid = int(item.dependency.fs_config.gid) if item.dependency.fs_config else 0
             ctx = item.dependency.selinux_context or "u:object_r:system_file:s0"
             customize_lines.append(
-                f"[ -e \"$MODPATH/\"{safe_shell_arg(zip_rel)} ] && set_perm \"$MODPATH/\"{safe_shell_arg(zip_rel)} {uid} {gid} {mode} {safe_shell_arg(ctx)}"
+                f'[ -e "$MODPATH/"{safe_shell_arg(zip_rel)} ] && set_perm "$MODPATH/"{safe_shell_arg(zip_rel)} {uid} {gid} {mode} {safe_shell_arg(ctx)}'
             )
             manifest_entries.append(
                 {
                     "path": zip_rel,
-                    "action": item.action.value,
-                    "sha256": item.dependency.sha256,
+                    "action": action_label,
+                    "sha256": digest,
                     "selinux": ctx,
                 }
             )
 
-        # Include synthesized or custom companion helper files
         extra_prop_lines: list[str] = []
         for cf in companion_files or []:
             clean_rel = assert_safe_relative_path(cf.relative_path)
             if clean_rel == "sepolicy.rule":
-                sepolicy_lines.append(cf.content.strip())
+                for line in cf.content.splitlines():
+                    stripped = line.strip()
+                    if stripped and stripped not in sepolicy_seen:
+                        sepolicy_lines.append(stripped)
+                        sepolicy_seen.add(stripped)
                 continue
             if clean_rel == "system.prop":
                 extra_prop_lines.append(cf.content.strip())
@@ -95,9 +147,10 @@ def build_magisk_module(
             zf.writestr(zip_rel, payload)
             written_paths.add(zip_rel)
             digest = hashlib.sha256(payload).hexdigest()
+            mode = _safe_mode(cf.mode)
             sha_lines.append(f"{digest}  {zip_rel}")
             customize_lines.append(
-                f"[ -e \"$MODPATH/\"{safe_shell_arg(zip_rel)} ] && set_perm \"$MODPATH/\"{safe_shell_arg(zip_rel)} 0 0 {cf.mode} {safe_shell_arg(cf.selinux_context)}"
+                f'[ -e "$MODPATH/"{safe_shell_arg(zip_rel)} ] && set_perm "$MODPATH/"{safe_shell_arg(zip_rel)} 0 0 {mode} {safe_shell_arg(cf.selinux_context)}'
             )
             manifest_entries.append(
                 {
@@ -108,11 +161,14 @@ def build_magisk_module(
                 }
             )
 
+        if replace_dirs:
+            customize_lines.insert(1, 'REPLACE="\n' + "\n".join(replace_dirs) + '\n"')
+
         if extra_prop_lines:
             zf.writestr("system.prop", "\n".join(extra_prop_lines) + "\n")
         zf.writestr("customize.sh", "\n".join(customize_lines) + "\n")
         zf.writestr("sepolicy.rule", "\n".join(sepolicy_lines) + "\n")
-        zf.writestr("post-fs-data.sh", "#!/system/bin/sh\nMODDIR=${0%/*}\nexit 0\n")
+        _write_exec(zf, "post-fs-data.sh", "#!/system/bin/sh\nMODDIR=${0%/*}\nexit 0\n")
         zf.writestr("SHA256SUMS", "\n".join(sha_lines) + "\n")
         zf.writestr(
             "manifest.json",

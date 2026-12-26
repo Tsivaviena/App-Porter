@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 from .mio_sync import normalize_partition_root
 from .models import (
     CrossAnalysisItem,
@@ -10,7 +8,8 @@ from .models import (
     MioProject,
     PortAction,
 )
-from .security import sha256_file
+from .security import safe_join, sha256_file
+from .xml_merger import merge_android_xml
 
 
 def cross_analyze(
@@ -18,18 +17,19 @@ def cross_analyze(
     target: MioProject,
     dependencies: list[DependencyItem],
 ) -> list[CrossAnalysisItem]:
-    """Compare every dependency against target ROM (especially vendor/VNDK)."""
+    """Compare every dependency against target ROM (especially vendor/VNDK) with surgical XML merging."""
     results: list[CrossAnalysisItem] = []
 
     for dep in dependencies:
         src_rel_inside = dep.relative_path.split("/", 1)[1]
         src_root = normalize_partition_root(source, dep.partition)
-        src_path = src_root / src_rel_inside
+        src_path = safe_join(src_root, src_rel_inside)
 
         tgt_root = normalize_partition_root(target, dep.partition)
-        tgt_path = tgt_root / src_rel_inside
+        tgt_path = safe_join(tgt_root, src_rel_inside)
         tgt_exists = tgt_path.is_file() and not tgt_path.is_symlink()
         tgt_sha = sha256_file(tgt_path) if tgt_exists else None
+        merged_content: str | None = None
 
         if dep.kind == DependencyKind.OAT_ARTIFACT:
             action = PortAction.STRIP_OAT
@@ -50,7 +50,12 @@ def cross_analyze(
         elif dep.kind in (DependencyKind.PRIVAPP_XML, DependencyKind.SYSCONFIG_XML, DependencyKind.DEFAULT_PERM_XML) and tgt_exists:
             action = PortAction.MERGE_XML
             risk = "medium"
-            reason = "XML deja present dans la cible : fusion chirurgicale des balises requise."
+            reason = "XML deja present dans la cible : fusion chirurgicale des balises effectuee sans perte."
+            if src_path.is_file():
+                merged_content = merge_android_xml(
+                    tgt_path.read_text(encoding="utf-8", errors="replace"),
+                    src_path.read_text(encoding="utf-8", errors="replace"),
+                )
         elif dep.kind == DependencyKind.SEPOLICY:
             action = PortAction.PATCH_SEPOLICY
             risk = "high"
@@ -75,6 +80,7 @@ def cross_analyze(
                 reason=reason,
                 source_path=src_path if src_path.is_file() else None,
                 target_path=tgt_path if tgt_exists else None,
+                merged_content=merged_content,
             )
         )
 

@@ -1,4 +1,4 @@
-name: Build Offline Linux .deb Package (< 70 MB)
+name: Build Standalone Offline Linux .deb Package (< 70 MB)
 
 on:
   push:
@@ -48,7 +48,8 @@ jobs:
             dpkg-dev \
             fakeroot \
             lintian \
-            binutils
+            binutils \
+            xz-utils
 
       - name: Enforce 100% offline guarantee (no network imports)
         working-directory: ${{ steps.detect.outputs.project_dir }}
@@ -64,16 +65,17 @@ jobs:
         run: |
           PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-      - name: Build .deb package
+      - name: Build standalone offline .deb package (bundled PyQt6 trimmed + pyelftools)
         id: build_deb
         working-directory: ${{ steps.detect.outputs.project_dir }}
         run: |
           chmod +x scripts/build_deb.sh packaging/deb/DEBIAN/postinst packaging/deb/DEBIAN/prerm
           VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
-          ./scripts/build_deb.sh "$VERSION"
+          ./scripts/build_deb.sh --bundle-deps "$VERSION"
           DEB_FILE="dist/mioport-studio_${VERSION}_amd64.deb"
           DEB_BYTES=$(stat -c%s "$DEB_FILE")
-          echo "Taille du paquet .deb : ${DEB_BYTES} octets"
+          DEB_MB=$(python3 -c "print(f'{${DEB_BYTES} / (1024*1024):.2f}')")
+          echo "Taille du paquet .deb autonome : ${DEB_BYTES} octets (${DEB_MB} Mo)"
           if [ "$DEB_BYTES" -gt "$MAX_DEB_BYTES" ]; then
             echo "ERREUR: Le paquet .deb depasse la limite stricte de 70 Mo (${DEB_BYTES} > ${MAX_DEB_BYTES})."
             exit 1
@@ -87,17 +89,18 @@ jobs:
         run: |
           DEB_FILE="${{ steps.build_deb.outputs.deb_file }}"
           dpkg-deb --info "$DEB_FILE"
-          dpkg-deb --contents "$DEB_FILE"
+          dpkg-deb --contents "$DEB_FILE" | head -n 60
           lintian --no-tag-display-limit --fail-on error "$DEB_FILE" || true
 
-      - name: Smoke-test offline install inside runner
+      - name: Smoke-test 100% offline dpkg -i install (no APT needed)
         run: |
           DEB_FILE="${{ steps.build_deb.outputs.deb_file }}"
-          sudo apt-get install -y --no-install-recommends "./$DEB_FILE"
+          sudo dpkg -i "./$DEB_FILE"
           mioport --version
           mioport audit
           mioport diagnose --help
           mioport synthesize --help
+          QT_QPA_PLATFORM=offscreen python3 -c "import sys; sys.path.insert(0, '/opt/mioport-studio/vendor'); from PyQt6.QtWidgets import QApplication; app = QApplication([]); print('PYQT6_OFFSCREEN_OK')"
           sudo dpkg -r mioport-studio
 
       - name: Upload .deb artifact
