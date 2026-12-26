@@ -22,8 +22,10 @@ cp "${ROOT_DIR}/packaging/deb/DEBIAN/postinst" "${BUILD_DIR}/DEBIAN/postinst"
 cp "${ROOT_DIR}/packaging/deb/DEBIAN/prerm" "${BUILD_DIR}/DEBIAN/prerm"
 chmod 0755 "${BUILD_DIR}/DEBIAN/postinst" "${BUILD_DIR}/DEBIAN/prerm"
 
-# Copy application source
+# Copy application source (excluding Python bytecode caches)
 cp -r "${ROOT_DIR}/src/mioport" "${BUILD_DIR}/opt/${PKG_NAME}/src/"
+find "${BUILD_DIR}/opt/${PKG_NAME}" -type d -name '__pycache__' -exec rm -rf {} +
+find "${BUILD_DIR}/opt/${PKG_NAME}" -type f -name '*.py[co]' -delete
 cp "${ROOT_DIR}/README.md" "${BUILD_DIR}/usr/share/doc/${PKG_NAME}/README.md"
 cp "${ROOT_DIR}/packaging/mioport-studio.desktop" "${BUILD_DIR}/usr/share/applications/mioport-studio.desktop"
 cp "${ROOT_DIR}/packaging/mioport-studio.svg" "${BUILD_DIR}/usr/share/icons/hicolor/scalable/apps/mioport-studio.svg"

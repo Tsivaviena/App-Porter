@@ -23,11 +23,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Detect Python package directory
+        id: detect
+        run: |
+          if [ -f "pyproject.toml" ] && [ -d "src/mioport" ]; then
+            echo "project_dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f "linux-app/pyproject.toml" ] && [ -d "linux-app/src/mioport" ]; then
+            echo "project_dir=linux-app" >> "$GITHUB_OUTPUT"
+          else
+            echo "ERREUR: Impossible de trouver pyproject.toml et src/mioport (ni a la racine ni dans linux-app/)."
+            exit 1
+          fi
+          echo "Repertoire projet detecte avec succes."
+
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: 'pip'
 
       - name: Install build & verification tools
         run: |
@@ -38,12 +50,8 @@ jobs:
             lintian \
             binutils
 
-      - name: Install test dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-
       - name: Enforce 100% offline guarantee (no network imports)
+        working-directory: ${{ steps.detect.outputs.project_dir }}
         run: |
           if grep -rnIE '\b(urllib|requests|httpx|aiohttp|http\.client|websocket)\b' src/mioport/; then
             echo "ERREUR: Import reseau interdit detecte — le paquet doit rester 100% offline."
@@ -52,14 +60,16 @@ jobs:
           echo "OK: 0 import reseau dans src/mioport/ (100% offline)."
 
       - name: Run unit tests & security guards
+        working-directory: ${{ steps.detect.outputs.project_dir }}
         run: |
-          python -m pytest -v --tb=short
+          PYTHONPATH=src python3 -m unittest discover -s tests -v
 
       - name: Build .deb package
         id: build_deb
+        working-directory: ${{ steps.detect.outputs.project_dir }}
         run: |
           chmod +x scripts/build_deb.sh packaging/deb/DEBIAN/postinst packaging/deb/DEBIAN/prerm
-          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
           ./scripts/build_deb.sh "$VERSION"
           DEB_FILE="dist/mioport-studio_${VERSION}_amd64.deb"
           DEB_BYTES=$(stat -c%s "$DEB_FILE")
@@ -69,7 +79,8 @@ jobs:
             exit 1
           fi
           sha256sum "$DEB_FILE" | tee "${DEB_FILE}.sha256"
-          echo "deb_file=$DEB_FILE" >> "$GITHUB_OUTPUT"
+          echo "deb_file=${{ steps.detect.outputs.project_dir }}/${DEB_FILE}" >> "$GITHUB_OUTPUT"
+          echo "sha_file=${{ steps.detect.outputs.project_dir }}/${DEB_FILE}.sha256" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Verify package structure and Lintian compliance
@@ -94,8 +105,8 @@ jobs:
         with:
           name: mioport-studio-offline-deb-${{ steps.build_deb.outputs.version }}
           path: |
-            dist/*.deb
-            dist/*.sha256
+            ${{ steps.build_deb.outputs.deb_file }}
+            ${{ steps.build_deb.outputs.sha_file }}
           if-no-files-found: error
 
       - name: Publish GitHub Release on tag
@@ -103,6 +114,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/*.deb
-            dist/*.sha256
+            ${{ steps.build_deb.outputs.deb_file }}
+            ${{ steps.build_deb.outputs.sha_file }}
           generate_release_notes: true
