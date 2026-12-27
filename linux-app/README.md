@@ -26,13 +26,13 @@ Extracteur atomique d'APK système et moteur de portage croisé pour projets **M
 
 ```bash
 chmod +x scripts/build_deb.sh
-./scripts/build_deb.sh 1.0.0
-sudo apt install ./dist/mioport-studio_1.0.0_amd64.deb
+./scripts/build_deb.sh --bundle-deps 1.0.0
+sudo dpkg -i ./dist/mioport-studio_1.0.0_amd64.deb
 ```
 
 ## GitHub Actions
 
-Poussez simplement ce dépôt sur GitHub : le workflow `.github/workflows/build-deb.yml` exécute les tests `pytest`, construit le `.deb`, vérifie le paquet avec `dpkg-deb` et `lintian`, réalise un test d'installation réel et publie l'artefact téléchargeable (ainsi qu'une GitHub Release sur chaque tag `v*`).
+Poussez simplement ce dépôt sur GitHub : le workflow `.github/workflows/build-deb.yml` exécute les tests `unittest`, construit le `.deb` autonome (`--bundle-deps`, compression `xz -9`, `< 70 Mo`), vérifie le paquet avec `dpkg-deb` et `lintian`, réalise un test d'installation réel hors ligne `dpkg -i` et publie l'artefact téléchargeable (ainsi qu'une GitHub Release sur chaque tag `v*`).
 
 ## Utilisation CLI
 
@@ -46,8 +46,9 @@ mioport analyze /chemin/vers/projet_source /chemin/vers/projet_cible --package c
 # Générer un module Magisk ET un patch cible atomique
 mioport port /chemin/vers/projet_source /chemin/vers/projet_cible \
   --package com.android.camera \
+  --synthesize-companions \
   --output-magisk ./out/MiCamera-Magisk.zip \
-  --output-target ./out/target-patch \
+  --output-target-backup ./out/target-backup \
   --log-dir ./out/logs
 ```
 
