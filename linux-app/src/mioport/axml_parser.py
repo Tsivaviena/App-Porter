@@ -34,6 +34,8 @@ class ParsedManifest:
     uses_libraries: list[str] = field(default_factory=list)
     uses_native_libraries: list[str] = field(default_factory=list)
     overlay_target_package: Optional[str] = None
+    queries_packages: list[str] = field(default_factory=list)
+    provider_authorities: list[str] = field(default_factory=list)
 
 
 def _decode_length8(data: bytes, offset: int) -> tuple[int, int]:
@@ -118,6 +120,7 @@ def parse_axml_manifest(data: bytes) -> ParsedManifest:
     limit = min(len(data), file_size if file_size >= header_size else len(data))
     offset = header_size
     strings: list[str] = []
+    element_stack: list[str] = []
 
     while offset + 8 <= limit:
         chunk_type, chunk_header_size, chunk_size = struct.unpack_from("<HHI", data, offset)
@@ -208,8 +211,21 @@ def parse_axml_manifest(data: bytes) -> ParsedManifest:
                 tgt_pkg = str_attr("targetPackage")
                 if tgt_pkg:
                     result.overlay_target_package = tgt_pkg
+            elif tag == "package" and "queries" in element_stack:
+                q_pkg = str_attr("name")
+                if q_pkg and q_pkg not in result.queries_packages:
+                    result.queries_packages.append(q_pkg)
+            elif tag == "provider":
+                raw_auth = str_attr("authorities")
+                if raw_auth:
+                    for auth in raw_auth.split(";"):
+                        clean_auth = auth.strip()
+                        if clean_auth and clean_auth not in result.provider_authorities:
+                            result.provider_authorities.append(clean_auth)
+            element_stack.append(tag)
         elif chunk_type == _RES_XML_END_ELEMENT_TYPE:
-            pass
+            if element_stack:
+                element_stack.pop()
         elif chunk_type == _RES_XML_RESOURCE_MAP_TYPE:
             pass
 

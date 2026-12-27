@@ -83,12 +83,14 @@ def main(argv: list[str] | None = None) -> int:
     extract_cmd = sub.add_parser("extract", help="Extraire l'APK et toutes ses dependances dans un dossier")
     extract_cmd.add_argument("source", type=Path)
     extract_cmd.add_argument("--package", required=True)
+    extract_cmd.add_argument("--extra-package", action="append", default=[])
     extract_cmd.add_argument("--out-dir", type=Path, required=True)
 
     port_cmd = sub.add_parser("port", help="Extraction + Portage vers Magisk et/ou Cible")
     port_cmd.add_argument("source", type=Path)
     port_cmd.add_argument("target", type=Path)
     port_cmd.add_argument("--package", required=True)
+    port_cmd.add_argument("--extra-package", action="append", default=[])
     port_cmd.add_argument("--output-magisk", type=Path)
     port_cmd.add_argument("--output-target-backup", type=Path)
     port_cmd.add_argument("--synthesize-companions", action="store_true")
@@ -147,7 +149,11 @@ def main(argv: list[str] | None = None) -> int:
             if not selected:
                 print(f"APK introuvable: {args.package}", file=sys.stderr)
                 return 2
-            report = resolve_dependency_report(src, selected)
+            extras = [
+                a for a in apks
+                if a.package_name in args.extra_package or a.name in args.extra_package
+            ]
+            report = resolve_dependency_report(src, selected, extra_apks=extras)
             manifest = extract_raw_bundle(src, report.items, args.out_dir)
             print(
                 json.dumps(
@@ -175,10 +181,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"APK introuvable: {args.package}", file=sys.stderr)
                 return 2
 
+            extras = [
+                a for a in apks
+                if a.package_name in getattr(args, "extra_package", [])
+                or a.name in getattr(args, "extra_package", [])
+            ]
             logger.log("INFO", "EXTRACT", f"Resolution de {selected.package_name}", selected.relative_path)
-            deps = resolve_dependency_closure(src, selected)
+            report = resolve_dependency_report(src, selected, extra_apks=extras)
+            deps = report.items
             analysis = cross_analyze(src, tgt, deps)
-            logger.log("INFO", "CROSS", f"{len(analysis)} elements analyses contre {tgt.name}")
+            logger.log("INFO", "CROSS", f"{len(analysis)} elements analyses ({len(report.sibling_apks)} APKs compagnons) contre {tgt.name}")
 
             if args.command == "analyze":
                 summary = [

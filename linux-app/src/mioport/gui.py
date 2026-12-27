@@ -377,6 +377,7 @@ def launch() -> None:
             self.target_index: ProjectIndex | None = None
             self.apks: list[ApkEntry] = []
             self.selected_apk: ApkEntry | None = None
+            self.extra_apks: list[ApkEntry] = []
             self.report: ExtractionReport = ExtractionReport()
             self.analysis: list[CrossAnalysisItem] = []
             self.diagnostics: list[DiagnosticCheck] = []
@@ -535,6 +536,9 @@ def launch() -> None:
             name_col.addWidget(self.sel_sub_lbl)
             top_sum.addLayout(name_col, 1)
 
+            self.add_apk_btn = QPushButton("+ Ajouter APK")
+            self.add_apk_btn.clicked.connect(self._manage_extra_apks)
+            top_sum.addWidget(self.add_apk_btn)
             self.diag_btn = QPushButton("Diagnostic 6 domaines")
             self.diag_btn.clicked.connect(self._run_diagnostic)
             top_sum.addWidget(self.diag_btn)
@@ -544,13 +548,15 @@ def launch() -> None:
             pills_row.setSpacing(8)
             self.pill_deps = QLabel("Fichiers : 0")
             self.pill_deps.setObjectName("StatPill")
+            self.pill_apks = QLabel("APKs : 0")
+            self.pill_apks.setObjectName("StatPill")
             self.pill_libs = QLabel("Libs .so : 0")
             self.pill_libs.setObjectName("StatPill")
             self.pill_size = QLabel("Volume : 0 o")
             self.pill_size.setObjectName("StatPill")
             self.pill_risk = QLabel("Conflits vendor : 0")
             self.pill_risk.setObjectName("StatPill")
-            for p in (self.pill_deps, self.pill_libs, self.pill_size, self.pill_risk):
+            for p in (self.pill_deps, self.pill_apks, self.pill_libs, self.pill_size, self.pill_risk):
                 pills_row.addWidget(p)
             pills_row.addStretch(1)
             self.synth_check = QCheckBox("Synthetiser les fichiers compagnons (XML / sepolicy / props / linker)")
@@ -711,6 +717,7 @@ def launch() -> None:
             has_deps = bool(self.report.items)
             has_analysis = bool(self.analysis)
             has_both = bool(self.source_project and self.target_project)
+            self.add_apk_btn.setEnabled(bool(self.selected_apk and len(self.apks) > 1))
             self.extract_btn.setEnabled(has_deps and bool(self.source_project))
             self.magisk_btn.setEnabled(has_analysis and bool(self.selected_apk))
             self.inject_btn.setEnabled(has_analysis and bool(self.target_project) and bool(self.selected_apk))
@@ -818,7 +825,57 @@ def launch() -> None:
             if apk is None:
                 return
             self.selected_apk = apk
+            self.extra_apks = []
             self._start_analysis(apk)
+
+        def _manage_extra_apks(self) -> None:
+            if not self.selected_apk or not self.apks:
+                return
+            from PyQt6.QtWidgets import QDialog, QDialogButtonBox
+
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Ajouter des APKs compagnons au module")
+            dlg.resize(560, 500)
+            d_layout = QVBoxLayout(dlg)
+            search = QLineEdit()
+            search.setPlaceholderText("Filtrer (ex: gallery, mediaeditor, extension, miui)...")
+            d_layout.addWidget(search)
+            lst = QListWidget()
+            d_layout.addWidget(lst, 1)
+            checked_paths = {a.relative_path for a in self.extra_apks}
+
+            def _populate(q: str) -> None:
+                ql = q.strip().lower()
+                lst.clear()
+                for a in self.apks:
+                    if a.relative_path == self.selected_apk.relative_path:
+                        continue
+                    if ql and not (ql in a.name.lower() or ql in a.package_name.lower() or ql in a.relative_path.lower()):
+                        continue
+                    it = QListWidgetItem(f"{a.name} ({a.package_name}) [{a.partition}]")
+                    it.setData(Qt.ItemDataRole.UserRole, a.relative_path)
+                    it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    it.setCheckState(Qt.CheckState.Checked if a.relative_path in checked_paths else Qt.CheckState.Unchecked)
+                    lst.addItem(it)
+
+            def _on_changed(it: QListWidgetItem) -> None:
+                rp = it.data(Qt.ItemDataRole.UserRole)
+                if it.checkState() == Qt.CheckState.Checked:
+                    checked_paths.add(rp)
+                else:
+                    checked_paths.discard(rp)
+
+            lst.itemChanged.connect(_on_changed)
+            search.textChanged.connect(_populate)
+            _populate("")
+
+            btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+            btns.accepted.connect(dlg.accept)
+            btns.rejected.connect(dlg.reject)
+            d_layout.addWidget(btns)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.extra_apks = [a for a in self.apks if a.relative_path in checked_paths]
+                self._start_analysis(self.selected_apk)
 
         def _start_analysis(self, apk: ApkEntry) -> None:
             if not self.source_project:
@@ -830,6 +887,7 @@ def launch() -> None:
             tgt = self.target_project
             tgt_idx = self.target_index
             want_synth = self.synth_check.isChecked()
+            extras = list(self.extra_apks)
 
             self.sel_title_lbl.setText(f"{apk.name}  ({apk.package_name})")
             self.sel_sub_lbl.setText(
@@ -837,7 +895,7 @@ def launch() -> None:
             )
 
             def _job(emit):
-                rep = resolve_dependency_report(src, apk, project_index=src_idx, progress_cb=emit)
+                rep = resolve_dependency_report(src, apk, project_index=src_idx, progress_cb=emit, extra_apks=extras)
                 cross = cross_analyze(src, tgt, rep.items, target_index=tgt_idx) if tgt else []
                 comps = (
                     build_real_companions(src, tgt, apk, include_init_rc=True)
@@ -857,7 +915,7 @@ def launch() -> None:
                 self._append_log(
                     "INFO",
                     "EXTRACT",
-                    f"{apk.name} : {len(rep.items)} fichiers resolus ({len(rep.sibling_apks)} splits/compagnons, {len(rep.unresolved_libs)} non resolues)",
+                    f"{apk.name} : {len(rep.items)} fichiers resolus ({len(rep.sibling_apks)} APKs compagnons/splits, {len(rep.unresolved_libs)} non resolues)",
                     apk.relative_path,
                 )
                 self._refresh_action_states()
@@ -872,6 +930,7 @@ def launch() -> None:
             comps: list[CompanionFile],
         ) -> None:
             total_size = sum(d.size_bytes for d in rep.items)
+            apk_count = sum(1 for d in rep.items if d.kind.value in ("apk", "overlay_rro"))
             lib_count = sum(1 for d in rep.items if d.kind.value == "native_lib")
             vendor_conflicts = sum(1 for a in cross if a.action == PortAction.CONFLICT_VENDOR)
 
@@ -879,6 +938,7 @@ def launch() -> None:
                 f"{apk.partition}/{apk.app_type}  •  v{apk.version_name or '?'}  •  SDK {apk.min_sdk or '?'}/{apk.target_sdk or '?'}  •  Permissions : {len(apk.uses_permissions)}  •  uses-library : {', '.join(apk.uses_libraries) or 'aucune'}"
             )
             self.pill_deps.setText(f"Fichiers : {len(rep.items)}")
+            self.pill_apks.setText(f"APKs : {apk_count}")
             self.pill_libs.setText(f"Libs .so : {lib_count}")
             self.pill_size.setText(f"Volume : {_fmt_size(total_size)}")
             self.pill_risk.setText(f"Conflits vendor : {vendor_conflicts}")

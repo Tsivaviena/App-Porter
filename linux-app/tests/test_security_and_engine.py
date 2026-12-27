@@ -373,6 +373,65 @@ class SecurityAndSyncTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((base / "cli_ext" / "manifest.json").is_file())
 
+    def test_miui_camera_companion_apks_in_magisk_zip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "src"
+            tgt = base / "tgt"
+            out_zip = base / "MiuiCam-Magisk.zip"
+
+            # Source MIUI ROM with MiuiCamera, MiuiGallery (dex ref), CameraTools (helper), miuisystem.apk, and a manual extra APK
+            cam_dir = src / "product" / "priv-app" / "MiuiCamera"
+            gal_dir = src / "product" / "priv-app" / "MiuiGallery"
+            ext_dir = src / "system_ext" / "priv-app" / "CameraExt"
+            man_dir = src / "product" / "app" / "MiMediaEditor"
+            fw_dir = src / "system" / "framework"
+            lib_dir = src / "system_ext" / "lib64"
+            for d in (cam_dir, gal_dir, ext_dir, man_dir, fw_dir, lib_dir):
+                d.mkdir(parents=True)
+            (tgt / "system").mkdir(parents=True)
+
+            elf_ext = _build_minimal_elf64_arm64("libc.so", "libext_cam.so")
+            (lib_dir / "libext_cam.so").write_bytes(elf_ext)
+            (fw_dir / "miuisystem.apk").write_bytes(b"PK\x03\x04fw")
+
+            with zipfile.ZipFile(cam_dir / "MiuiCamera.apk", "w") as zf:
+                zf.writestr("AndroidManifest.xml", _build_minimal_axml("com.android.camera", "android.permission.CAMERA"))
+                # Simulated DEX string referencing com.xiaomi.custom.cambridge
+                zf.writestr("classes.dex", b"dex\n035\x00com.miui.gallery\x00com.xiaomi.custom.cambridge\x00")
+            with zipfile.ZipFile(gal_dir / "MiuiGallery.apk", "w") as zf:
+                zf.writestr("AndroidManifest.xml", _build_minimal_axml("com.miui.gallery", "android.permission.READ_MEDIA_IMAGES"))
+            with zipfile.ZipFile(ext_dir / "CameraExt.apk", "w") as zf:
+                zf.writestr("AndroidManifest.xml", _build_minimal_axml("com.xiaomi.custom.cambridge", "android.permission.CAMERA"))
+                zf.writestr("lib/arm64-v8a/libbridge.so", _build_minimal_elf64_arm64("libext_cam.so", "libbridge.so"))
+            with zipfile.ZipFile(man_dir / "MiMediaEditor.apk", "w") as zf:
+                zf.writestr("AndroidManifest.xml", _build_minimal_axml("com.miui.mediaeditor", "android.permission.WRITE_EXTERNAL_STORAGE"))
+
+            src_proj = load_mio_project(src)
+            tgt_proj = load_mio_project(tgt)
+            apks = scan_apks(src_proj)
+            src_idx = build_project_index(src_proj, apks=apks)
+            cam_apk = next(a for a in apks if a.name == "MiuiCamera")
+            rep = resolve_dependency_report(src_proj, cam_apk, project_index=src_idx)
+
+            paths = {d.relative_path for d in rep.items}
+            self.assertIn("product/priv-app/MiuiCamera/MiuiCamera.apk", paths)
+            self.assertIn("product/priv-app/MiuiGallery/MiuiGallery.apk", paths)
+            self.assertIn("system_ext/priv-app/CameraExt/CameraExt.apk", paths)
+            self.assertIn("product/app/MiMediaEditor/MiMediaEditor.apk", paths)
+            # Companion APK native DT_NEEDED lib resolved too!
+            self.assertIn("system_ext/lib64/libext_cam.so", paths)
+
+            analysis = cross_analyze(src_proj, tgt_proj, rep.items)
+            build_magisk_module("mioport_miuicamera", "MioPort MiuiCamera", "Test", analysis, out_zip)
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("system/product/priv-app/MiuiCamera/MiuiCamera.apk", names)
+                self.assertIn("system/product/priv-app/MiuiGallery/MiuiGallery.apk", names)
+                self.assertIn("system/system_ext/priv-app/CameraExt/CameraExt.apk", names)
+                self.assertIn("system/product/app/MiMediaEditor/MiMediaEditor.apk", names)
+                self.assertIn("system/system_ext/lib64/libext_cam.so", names)
+
     def test_strictly_offline_no_network_imports(self) -> None:
         src_dir = Path(__file__).resolve().parent.parent / "src" / "mioport"
         forbidden = re.compile(r"\b(urllib|requests|httpx|aiohttp|http\.client|websocket)\b")

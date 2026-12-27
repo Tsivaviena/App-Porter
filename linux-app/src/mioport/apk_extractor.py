@@ -18,8 +18,36 @@ from .models import ApkEntry, DependencyItem, DependencyKind, MioProject
 from .security import assert_safe_relative_path, atomic_write_bytes, atomic_write_text, safe_join, sha256_file
 
 _MAX_EMBEDDED_SO_BYTES = 64 * 1024 * 1024  # 64 MiB cap per embedded .so
+_MAX_DEX_SCAN_BYTES = 32 * 1024 * 1024      # 32 MiB cap per classes*.dex
+_MAX_COMPANION_APKS = 16
 _LIB_XML_RE = re.compile(r'<library\s+[^>]*name="([^"]+)"[^>]*file="([^"]+)"', re.IGNORECASE)
 _GENERIC_SHARED_UIDS = {"android.uid.system", "android.uid.shell", "android.uid.phone", "android.uid.bluetooth", "android.uid.nfc"}
+_IGNORED_COMPANION_PKGS = {
+    "android",
+    "com.android.settings",
+    "com.android.systemui",
+    "com.android.phone",
+    "com.android.bluetooth",
+    "com.android.nfc",
+    "com.android.shell",
+    "com.android.vending",
+    "com.android.chrome",
+    "com.google.android.gms",
+    "com.google.android.gsf",
+    "com.google.android.googlequicksearchbox",
+    "com.miui.securitycenter",
+    "com.miui.home",
+}
+_CAMERA_COMPANION_PACKAGES = {
+    "com.miui.gallery",
+    "com.miui.mediaeditor",
+    "com.miui.extraphoto",
+    "com.xiaomi.cameratools",
+    "com.android.cameraextensions",
+    "com.xiaomi.scanner",
+}
+_CAMERA_COMPANION_PREFIXES = ("com.xiaomi.camera.", "com.miui.camera.")
+_MIUI_FRAMEWORK_APKS = ("miuisystem.apk", "framework-ext-res.apk")
 _EXTRA_APP_EXTS = {".jar", ".xml", ".json", ".bin", ".conf", ".txt"}
 
 
@@ -29,6 +57,8 @@ class ProjectIndex:
     shared_libs: dict[tuple[bool, str], tuple[str, Path]] = field(default_factory=dict)
     java_libs: dict[str, tuple[str, Path]] = field(default_factory=dict)
     overlays_by_target: dict[str, list[tuple[str, Path]]] = field(default_factory=dict)
+    apks_by_package: dict[str, ApkEntry] = field(default_factory=dict)
+    apks_by_authority: dict[str, ApkEntry] = field(default_factory=dict)
     apks: list[ApkEntry] = field(default_factory=list)
 
 
@@ -106,6 +136,8 @@ def scan_apks(
                         has_oat=oat_dir.is_dir(),
                         shared_user_id=manifest.shared_user_id,
                         overlay_target_package=manifest.overlay_target_package,
+                        queries_packages=manifest.queries_packages,
+                        provider_authorities=manifest.provider_authorities,
                     )
                 )
     return discovered
@@ -176,19 +208,101 @@ def build_project_index(
 
     apk_list = apks if apks is not None else scan_apks(project, compute_sha=False)
     overlays: dict[str, list[tuple[str, Path]]] = {}
+    apks_by_pkg: dict[str, ApkEntry] = {}
+    apks_by_auth: dict[str, ApkEntry] = {}
     for a in apk_list:
         if a.app_type == "overlay" and a.overlay_target_package:
             rel_inside = a.relative_path.split("/", 1)[1]
             ov_path = normalize_partition_root(project, a.partition) / rel_inside
             if ov_path.is_file():
                 overlays.setdefault(a.overlay_target_package, []).append((a.partition, ov_path))
+        else:
+            if a.package_name and a.package_name not in apks_by_pkg:
+                apks_by_pkg[a.package_name] = a
+            for auth in a.provider_authorities:
+                if auth not in apks_by_auth:
+                    apks_by_auth[auth] = a
 
     return ProjectIndex(
         shared_libs=shared_libs,
         java_libs=java_libs,
         overlays_by_target=overlays,
+        apks_by_package=apks_by_pkg,
+        apks_by_authority=apks_by_auth,
         apks=apk_list,
     )
+
+
+def _is_ignored_companion(pkg: str) -> bool:
+    if not pkg or len(pkg) < 6 or pkg in _IGNORED_COMPANION_PKGS:
+        return True
+    return pkg.startswith(("com.android.providers.", "com.android.internal."))
+
+
+def _discover_companion_apks(
+    apk_path: Path,
+    apk: ApkEntry,
+    project_index: ProjectIndex,
+    is_camera: bool,
+) -> list[tuple[ApkEntry, str]]:
+    """Find companion APKs referenced via <queries>, DEX strings, provider authorities, or Camera family."""
+    found: dict[str, tuple[ApkEntry, str]] = {}
+
+    def _add(entry: ApkEntry, reason: str) -> None:
+        if entry.relative_path == apk.relative_path or entry.package_name == apk.package_name:
+            return
+        if _is_ignored_companion(entry.package_name):
+            return
+        if entry.package_name not in found and len(found) < _MAX_COMPANION_APKS:
+            found[entry.package_name] = (entry, reason)
+
+    # 1. Explicit <queries><package android:name="..."/></queries>
+    for q_pkg in apk.queries_packages:
+        candidate = project_index.apks_by_package.get(q_pkg)
+        if candidate:
+            _add(candidate, "queries")
+
+    # 2. Known Camera/MIUI/HyperOS companion APKs when porting a Camera app
+    if is_camera:
+        for pkg_name, candidate in project_index.apks_by_package.items():
+            if pkg_name in _CAMERA_COMPANION_PACKAGES or pkg_name.startswith(_CAMERA_COMPANION_PREFIXES):
+                _add(candidate, "camera-helper")
+
+    # 3. Fast byte scan of classes*.dex against indexed companion packages & provider authorities
+    pkg_candidates = [
+        (pkg_name.encode("utf-8"), entry)
+        for pkg_name, entry in project_index.apks_by_package.items()
+        if not _is_ignored_companion(pkg_name)
+        and entry.package_name != apk.package_name
+        and entry.package_name not in found
+    ]
+    auth_candidates = [
+        (auth.encode("utf-8"), entry)
+        for auth, entry in project_index.apks_by_authority.items()
+        if len(auth) >= 8
+        and not _is_ignored_companion(entry.package_name)
+        and entry.package_name != apk.package_name
+        and entry.package_name not in found
+    ]
+    if pkg_candidates or auth_candidates:
+        try:
+            with zipfile.ZipFile(apk_path, "r") as zf:
+                for member in zf.infolist():
+                    if not (member.filename.startswith("classes") and member.filename.endswith(".dex")):
+                        continue
+                    if member.file_size > _MAX_DEX_SCAN_BYTES:
+                        continue
+                    blob = zf.read(member)
+                    for needle, entry in pkg_candidates:
+                        if entry.package_name not in found and needle in blob:
+                            _add(entry, "dex-ref")
+                    for needle, entry in auth_candidates:
+                        if entry.package_name not in found and needle in blob:
+                            _add(entry, "provider-ref")
+        except (zipfile.BadZipFile, OSError):
+            pass
+
+    return list(found.values())
 
 
 def resolve_dependency_report(
@@ -196,6 +310,7 @@ def resolve_dependency_report(
     apk: ApkEntry,
     project_index: Optional[ProjectIndex] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
+    extra_apks: Optional[list[ApkEntry]] = None,
 ) -> ExtractionReport:
     """Full atomic extraction report: APK, splits, companion APKs, ELF BFS, Java JARs, XMLs, configs, VINTF, SELinux, overlays, and unresolved DT_NEEDED."""
     part_root = normalize_partition_root(project, apk.partition)
@@ -443,16 +558,155 @@ def resolve_dependency_report(
             if ov_path != apk_path:
                 register(DependencyKind.OVERLAY_RRO, ov_part, ov_path, f"{apk_rel} (overlay)")
 
+    companion_targets: list[tuple[ApkEntry, str]] = []
+    seen_companion_rel: set[str] = {apk.relative_path}
+
     if apk.shared_user_id and apk.shared_user_id not in _GENERIC_SHARED_UIDS:
         for other in project_index.apks:
-            if other.relative_path == apk.relative_path:
+            if other.relative_path not in seen_companion_rel and other.shared_user_id == apk.shared_user_id:
+                companion_targets.append((other, "sharedUserId"))
+                seen_companion_rel.add(other.relative_path)
+
+    # 6. Auto-discover APK-to-APK dependencies (<queries>, DEX refs, providers, Camera helpers)
+    if progress_cb:
+        progress_cb("Detection des APKs compagnons (<queries>, DEX, providers)...")
+    for comp_apk, reason in _discover_companion_apks(apk_path, apk, project_index, is_camera):
+        if comp_apk.relative_path not in seen_companion_rel:
+            companion_targets.append((comp_apk, reason))
+            seen_companion_rel.add(comp_apk.relative_path)
+
+    # 7. Include any manually selected companion APKs from GUI/CLI
+    for manual in extra_apks or []:
+        if manual.relative_path not in seen_companion_rel:
+            companion_targets.append((manual, "manuel"))
+            seen_companion_rel.add(manual.relative_path)
+
+    # Pull MIUI/HyperOS framework resource APKs when porting a MIUI/Xiaomi Camera app
+    if is_camera and any(t in f"{pkg} {stem}" for t in ("miui", "xiaomi", "hyperos", "leica")):
+        for partition in project.partitions:
+            fw_dir = normalize_partition_root(project, partition) / "framework"
+            if not fw_dir.is_dir():
                 continue
-            if other.shared_user_id == apk.shared_user_id:
-                rel_in = other.relative_path.split("/", 1)[1]
-                other_path = normalize_partition_root(project, other.partition) / rel_in
-                if other_path.is_file() and not other_path.is_symlink():
-                    sib_rel = register(DependencyKind.APK, other.partition, other_path, f"{apk_rel} (sharedUserId)")
-                    sibling_apks.append(sib_rel)
+            for fw_apk_name in _MIUI_FRAMEWORK_APKS:
+                fw_apk = fw_dir / fw_apk_name
+                if fw_apk.is_file() and not fw_apk.is_symlink():
+                    fw_rel = register(DependencyKind.APK, partition, fw_apk, f"{apk_rel} (miui-framework-res)")
+                    sibling_apks.append(fw_rel)
+
+    # Resolve each companion APK's own splits, native libs, DT_NEEDED, XMLs, and overlays
+    comp_queue: deque[tuple[Path, str, bool]] = deque()
+    for comp_apk, reason in companion_targets:
+        comp_root = normalize_partition_root(project, comp_apk.partition)
+        comp_inside = comp_apk.relative_path.split("/", 1)[1]
+        comp_path = comp_root / comp_inside
+        if not comp_path.is_file() or comp_path.is_symlink():
+            continue
+        comp_rel = register(DependencyKind.APK, comp_apk.partition, comp_path, f"{apk_rel} ({reason})")
+        sibling_apks.append(comp_rel)
+
+        # Companion splits & adjacent libs
+        comp_dir = comp_path.parent
+        comp_archives = [(comp_path, comp_rel)]
+        for c_sib in sorted(comp_dir.glob("*.apk")):
+            if c_sib != comp_path and c_sib.is_file() and not c_sib.is_symlink():
+                c_sib_rel = register(DependencyKind.APK, comp_apk.partition, c_sib, f"{comp_rel} (split)")
+                sibling_apks.append(c_sib_rel)
+                comp_archives.append((c_sib, c_sib_rel))
+        for c_so in sorted(comp_dir.rglob("*.so")):
+            if c_so.is_file() and not c_so.is_symlink():
+                info = read_elf_info(c_so)
+                so_rel = register(DependencyKind.NATIVE_LIB, comp_apk.partition, c_so, comp_rel, soname=info.soname, abi=info.abi)
+                comp_queue.append((c_so, so_rel, info.is_64bit))
+
+        # Companion embedded .so libs
+        for c_arch, c_arch_rel in comp_archives:
+            try:
+                with zipfile.ZipFile(c_arch, "r") as zf:
+                    for member in zf.infolist():
+                        if not (member.filename.startswith("lib/") and member.filename.endswith(".so")):
+                            continue
+                        if member.file_size > _MAX_EMBEDDED_SO_BYTES:
+                            continue
+                        parts = member.filename.split("/")
+                        if len(parts) < 3:
+                            continue
+                        emb_abi = parts[1]
+                        is_64 = "64" in emb_abi
+                        info = parse_elf_bytes(zf.read(member))
+                        eff_64 = info.is_64bit if info.abi else is_64
+                        for lib_name in info.needed:
+                            key = (eff_64, lib_name)
+                            if key in visited_libs:
+                                continue
+                            visited_libs.add(key)
+                            match = lib_index.get(key)
+                            if match:
+                                d_part, d_path = match
+                                d_rel = register(
+                                    DependencyKind.NATIVE_LIB,
+                                    d_part,
+                                    d_path,
+                                    f"{c_arch_rel}::{member.filename}",
+                                    soname=lib_name,
+                                    abi=emb_abi,
+                                )
+                                comp_queue.append((d_path, d_rel, eff_64))
+                            elif lib_name not in {"libc.so", "libm.so", "libdl.so", "liblog.so", "libz.so", "libandroid.so", "libstdc++.so"}:
+                                unresolved.add(lib_name)
+            except (zipfile.BadZipFile, OSError):
+                pass
+
+        # Companion overlays & permissions XML
+        if comp_apk.package_name:
+            for ov_part, ov_path in project_index.overlays_by_target.get(comp_apk.package_name, []):
+                if ov_path != comp_path:
+                    register(DependencyKind.OVERLAY_RRO, ov_part, ov_path, f"{comp_rel} (overlay)")
+        comp_tokens = [t for t in (comp_apk.package_name.lower(), comp_apk.name.lower()) if len(t) >= 4]
+        for partition in project.partitions:
+            p_root = normalize_partition_root(project, partition)
+            for sub, kind in (
+                ("etc/permissions", DependencyKind.PRIVAPP_XML),
+                ("etc/sysconfig", DependencyKind.SYSCONFIG_XML),
+                ("etc/default-permissions", DependencyKind.DEFAULT_PERM_XML),
+            ):
+                folder = p_root / sub
+                if not folder.is_dir():
+                    continue
+                for cfg in sorted(folder.glob("*.xml")):
+                    if not cfg.is_file() or cfg.is_symlink():
+                        continue
+                    low = cfg.name.lower()
+                    if any(tok in low for tok in comp_tokens) or (
+                        cfg.stat().st_size <= 512 * 1024
+                        and f'package="{comp_apk.package_name}"' in cfg.read_text(encoding="utf-8", errors="replace")
+                    ):
+                        register(kind, partition, cfg, comp_rel)
+
+    # Trace DT_NEEDED for companion APKs' native libs
+    while comp_queue:
+        current_so, parent_rel, parent_is_64 = comp_queue.popleft()
+        info = read_elf_info(current_so)
+        eff_64 = info.is_64bit if info.abi else parent_is_64
+        for lib_name in info.needed:
+            key = (eff_64, lib_name)
+            if key in visited_libs:
+                continue
+            visited_libs.add(key)
+            match = lib_index.get(key)
+            if not match:
+                if lib_name not in {"libc.so", "libm.so", "libdl.so", "liblog.so", "libz.so", "libandroid.so", "libstdc++.so"}:
+                    unresolved.add(lib_name)
+                continue
+            d_part, d_path = match
+            d_rel = register(
+                DependencyKind.NATIVE_LIB,
+                d_part,
+                d_path,
+                parent_rel,
+                soname=lib_name,
+                abi="arm64-v8a" if eff_64 else "armeabi-v7a",
+            )
+            comp_queue.append((d_path, d_rel, eff_64))
 
     return ExtractionReport(
         items=list(items.values()),

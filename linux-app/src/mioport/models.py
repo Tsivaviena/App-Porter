@@ -68,6 +68,8 @@ class ApkEntry:
     has_oat: bool = False
     shared_user_id: Optional[str] = None
     overlay_target_package: Optional[str] = None
+    queries_packages: list[str] = field(default_factory=list)
+    provider_authorities: list[str] = field(default_factory=list)
 
 
 @dataclass
