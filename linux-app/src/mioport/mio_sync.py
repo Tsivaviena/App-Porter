@@ -80,16 +80,34 @@ def parse_file_contexts(text: str) -> list[FileContextEntry]:
     return entries
 
 
+_COMPILED_CTX_CACHE: dict[int, list[tuple[re.Pattern[str], str]]] = {}
+
+
+def _get_compiled_contexts(file_contexts: list[FileContextEntry]) -> list[tuple[re.Pattern[str], str]]:
+    key = id(file_contexts)
+    cached = _COMPILED_CTX_CACHE.get(key)
+    if cached is not None and len(cached) <= len(file_contexts):
+        if len(cached) == len(file_contexts) or not file_contexts:
+            return cached
+    compiled: list[tuple[re.Pattern[str], str]] = []
+    for entry in reversed(file_contexts):
+        try:
+            compiled.append((re.compile(entry.pattern), entry.context))
+        except re.error:
+            continue
+    if len(_COMPILED_CTX_CACHE) > 16:
+        _COMPILED_CTX_CACHE.clear()
+    _COMPILED_CTX_CACHE[key] = compiled
+    return compiled
+
+
 def resolve_selinux_context(
     rel_path: str, file_contexts: list[FileContextEntry]
 ) -> str:
     candidate = "/" + rel_path.lstrip("/")
-    for entry in reversed(file_contexts):
-        try:
-            if re.fullmatch(entry.pattern, candidate):
-                return entry.context
-        except re.error:
-            continue
+    for rx, context in _get_compiled_contexts(file_contexts):
+        if rx.fullmatch(candidate):
+            return context
     if candidate.startswith(("/vendor/", "/odm/")):
         return "u:object_r:vendor_file:s0"
     if "/etc/permissions/" in candidate or "/etc/sysconfig/" in candidate:
@@ -146,6 +164,13 @@ def normalize_partition_root(project: MioProject, partition: str) -> Path:
     base = project.root / partition
     if partition == "system" and (base / "system" / "build.prop").is_file():
         return base / "system"
+    if not base.is_dir():
+        sar_nested = project.root / "system" / "system" / partition
+        if sar_nested.is_dir():
+            return sar_nested
+        sys_nested = project.root / "system" / partition
+        if sys_nested.is_dir():
+            return sys_nested
     return base
 
 

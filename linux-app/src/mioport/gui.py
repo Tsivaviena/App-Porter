@@ -3,33 +3,334 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from .apk_extractor import resolve_dependency_closure, scan_apks
+from .apk_extractor import (
+    ExtractionReport,
+    ProjectIndex,
+    build_project_index,
+    extract_raw_bundle,
+    resolve_dependency_report,
+    scan_apks,
+)
 from .cli import build_real_companions
 from .cross_analyzer import cross_analyze
-from .env_diagnostic import run_full_environment_diagnostic
+from .env_diagnostic import DiagnosticCheck, run_full_environment_diagnostic
+from .file_synthesizer import CompanionFile
 from .logger import AuditLogger
 from .magisk_builder import build_magisk_module
 from .mio_sync import load_mio_project
-from .models import ApkEntry, CrossAnalysisItem, MioProject
+from .models import ApkEntry, CrossAnalysisItem, MioProject, PortAction
 from .target_injector import inject_into_target
+
+_DARK_QSS = """
+QMainWindow, QWidget {
+    background-color: #0b1120;
+    color: #e2e8f0;
+    font-family: "Inter", "Ubuntu", "Noto Sans", sans-serif;
+    font-size: 13px;
+}
+QFrame#HeaderBar {
+    background-color: #0f172a;
+    border-bottom: 1px solid #1e293b;
+}
+QFrame#Card {
+    background-color: #111827;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+}
+QFrame#Sidebar {
+    background-color: #0f172a;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+}
+QFrame#StatusBarFrame {
+    background-color: #0f172a;
+    border-top: 1px solid #1e293b;
+}
+QLabel#BrandTitle {
+    font-size: 17px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+QLabel#BrandSub {
+    font-size: 11px;
+    color: #94a3b8;
+}
+QLabel#CardTitle {
+    font-size: 11px;
+    font-weight: 700;
+    color: #94a3b8;
+    letter-spacing: 0.6px;
+}
+QLabel#PathLabel {
+    font-size: 12px;
+    color: #e2e8f0;
+    font-weight: 600;
+}
+QLabel#MetaBadge {
+    background-color: #1e293b;
+    color: #cbd5e1;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#StatPill {
+    background-color: #1e293b;
+    color: #f8fafc;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#WarnBanner {
+    background-color: #451a03;
+    color: #fde68a;
+    border: 1px solid #92400e;
+    border-radius: 8px;
+    padding: 7px 10px;
+    font-size: 12px;
+}
+QLineEdit, QComboBox {
+    background-color: #0b1220;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    padding: 7px 10px;
+    selection-background-color: #4f46e5;
+}
+QLineEdit:focus, QComboBox:focus {
+    border: 1px solid #6366f1;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 24px;
+}
+QComboBox QAbstractItemView {
+    background-color: #0f172a;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    selection-background-color: #312e81;
+}
+QListWidget {
+    background-color: #0b1220;
+    border: 1px solid #1e293b;
+    border-radius: 8px;
+    padding: 4px;
+    outline: none;
+}
+QListWidget::item {
+    border-radius: 7px;
+    padding: 8px 10px;
+    margin: 2px 0;
+    border: 1px solid transparent;
+}
+QListWidget::item:hover {
+    background-color: #162033;
+}
+QListWidget::item:selected {
+    background-color: #1e1b4b;
+    border: 1px solid #6366f1;
+    color: #f8fafc;
+}
+QTabWidget::pane {
+    background-color: #111827;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    top: -1px;
+}
+QTabBar::tab {
+    background-color: #0f172a;
+    color: #94a3b8;
+    border: 1px solid #1e293b;
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 8px 14px;
+    margin-right: 4px;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    background-color: #111827;
+    color: #f8fafc;
+    border-color: #334155;
+    border-top: 2px solid #6366f1;
+}
+QTabBar::tab:hover:!selected {
+    color: #e2e8f0;
+    background-color: #162033;
+}
+QTableWidget {
+    background-color: #0b1220;
+    alternate-background-color: #0f172a;
+    color: #e2e8f0;
+    border: 1px solid #1e293b;
+    border-radius: 8px;
+    gridline-color: #1e293b;
+    selection-background-color: #1e1b4b;
+    selection-color: #f8fafc;
+}
+QHeaderView::section {
+    background-color: #111827;
+    color: #94a3b8;
+    font-weight: 700;
+    font-size: 11px;
+    padding: 7px 8px;
+    border: none;
+    border-bottom: 1px solid #1e293b;
+    border-right: 1px solid #1e293b;
+}
+QTextEdit {
+    background-color: #0b1220;
+    color: #e2e8f0;
+    border: 1px solid #1e293b;
+    border-radius: 8px;
+    padding: 8px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", "Ubuntu Mono", monospace;
+    font-size: 12px;
+}
+QPushButton {
+    background-color: #1e293b;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    padding: 7px 14px;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #334155;
+    border-color: #475569;
+}
+QPushButton:pressed {
+    background-color: #0f172a;
+}
+QPushButton:disabled {
+    background-color: #111827;
+    color: #475569;
+    border-color: #1e293b;
+}
+QPushButton#PrimaryBtn {
+    background-color: #4f46e5;
+    border-color: #6366f1;
+    color: #ffffff;
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: #6366f1;
+}
+QPushButton#SuccessBtn {
+    background-color: #059669;
+    border-color: #10b981;
+    color: #ffffff;
+}
+QPushButton#SuccessBtn:hover {
+    background-color: #10b981;
+}
+QPushButton#WarnBtn {
+    background-color: #b45309;
+    border-color: #f59e0b;
+    color: #ffffff;
+}
+QPushButton#WarnBtn:hover {
+    background-color: #d97706;
+}
+QCheckBox {
+    color: #cbd5e1;
+    spacing: 8px;
+    font-size: 12px;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid #475569;
+    background-color: #0b1220;
+}
+QCheckBox::indicator:checked {
+    background-color: #4f46e5;
+    border-color: #6366f1;
+}
+QProgressBar {
+    background-color: #1e293b;
+    border: none;
+    border-radius: 4px;
+    height: 8px;
+    text-align: center;
+}
+QProgressBar::chunk {
+    background-color: #6366f1;
+    border-radius: 4px;
+}
+QSplitter::handle {
+    background-color: transparent;
+    width: 8px;
+}
+QScrollBar:vertical {
+    background: #0b1220;
+    width: 10px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical {
+    background: #334155;
+    min-height: 24px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #475569;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0;
+}
+"""
+
+
+def _fmt_size(size_bytes: int) -> str:
+    if size_bytes >= 1024 * 1024:
+        return f"{size_bytes / (1024 * 1024):.1f} Mo"
+    if size_bytes >= 1024:
+        return f"{size_bytes / 1024:.0f} Ko"
+    return f"{size_bytes} o"
+
+
+def _action_label_and_color(action: PortAction) -> tuple[str, str]:
+    mapping = {
+        PortAction.INCLUDE_NEW: ("INCLURE", "#10b981"),
+        PortAction.REPLACE_SYSTEM_ONLY: ("REMPLACER (SYS)", "#f59e0b"),
+        PortAction.MERGE_XML: ("FUSION XML", "#38bdf8"),
+        PortAction.PORT_WITH_SHIM: ("PORT + SHIM", "#f97316"),
+        PortAction.CONFLICT_VENDOR: ("CONFLIT VENDOR", "#ef4444"),
+        PortAction.STRIP_OAT: ("SUPPR. OAT", "#a78bfa"),
+        PortAction.PATCH_SEPOLICY: ("SEPOLICY", "#fb7185"),
+        PortAction.SKIP_IDENTICAL: ("IDENTIQUE", "#64748b"),
+        PortAction.MANUAL_REVIEW: ("REVUE MANUELLE", "#f59e0b"),
+    }
+    return mapping.get(action, (action.value.upper(), "#cbd5e1"))
 
 
 def launch() -> None:
     try:
-        from PyQt6.QtCore import Qt
+        from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
+        from PyQt6.QtGui import QColor, QIcon
         from PyQt6.QtWidgets import (
+            QAbstractItemView,
             QApplication,
             QCheckBox,
+            QComboBox,
             QFileDialog,
+            QFrame,
             QHBoxLayout,
+            QHeaderView,
             QLabel,
             QLineEdit,
             QListWidget,
             QListWidgetItem,
             QMainWindow,
             QMessageBox,
+            QProgressBar,
             QPushButton,
             QSplitter,
+            QTableWidget,
+            QTableWidgetItem,
+            QTabWidget,
             QTextEdit,
             QVBoxLayout,
             QWidget,
@@ -43,232 +344,724 @@ def launch() -> None:
         )
         raise SystemExit(1) from exc
 
+    class _TaskWorker(QObject):
+        progress = pyqtSignal(str)
+        finished = pyqtSignal(object)
+        failed = pyqtSignal(str)
+
+        def __init__(self, fn) -> None:
+            super().__init__()
+            self._fn = fn
+
+        def run(self) -> None:
+            try:
+                res = self._fn(self.progress.emit)
+                self.finished.emit(res)
+            except Exception as exc:
+                self.failed.emit(str(exc))
+
     class MioPortWindow(QMainWindow):
         def __init__(self) -> None:
             super().__init__()
-            self.setWindowTitle("MioPort Studio — Extraction APK & Portage MIO Kitchen (Offline)")
-            self.resize(1280, 780)
+            self.setWindowTitle("MioPort Studio — Extraction APK & Portage MIO Kitchen (100% Offline)")
+            self.resize(1380, 840)
+            self.setMinimumSize(1024, 660)
+
+            icon_path = Path("/usr/share/icons/hicolor/scalable/apps/mioport-studio.svg")
+            if icon_path.is_file():
+                self.setWindowIcon(QIcon(str(icon_path)))
+
             self.source_project: MioProject | None = None
             self.target_project: MioProject | None = None
-            self.selected_apk: ApkEntry | None = None
+            self.source_index: ProjectIndex | None = None
+            self.target_index: ProjectIndex | None = None
             self.apks: list[ApkEntry] = []
+            self.selected_apk: ApkEntry | None = None
+            self.report: ExtractionReport = ExtractionReport()
             self.analysis: list[CrossAnalysisItem] = []
+            self.diagnostics: list[DiagnosticCheck] = []
+            self.companions: list[CompanionFile] = []
             self.logger = AuditLogger()
 
-            root = QWidget()
-            layout = QVBoxLayout(root)
+            self._workers: list[tuple[QThread, _TaskWorker]] = []
+            self._analyze_token = 0
 
-            src_row = QHBoxLayout()
-            self.src_input = QLineEdit()
-            self.src_input.setPlaceholderText("Projet MIO Kitchen Source...")
-            self.src_input.setReadOnly(True)
-            src_btn = QPushButton("Parcourir Source")
-            src_btn.clicked.connect(self._pick_source)
-            src_row.addWidget(QLabel("Source :"))
-            src_row.addWidget(self.src_input)
-            src_row.addWidget(src_btn)
-            layout.addLayout(src_row)
+            self._build_ui()
+            self._refresh_action_states()
+            self._append_log("INFO", "BOOT", "MioPort Studio pret (mode 100% offline, threads asynchrones actifs).")
 
-            tgt_row = QHBoxLayout()
-            self.tgt_input = QLineEdit()
-            self.tgt_input.setPlaceholderText("Projet ROM Cible (reference)...")
-            self.tgt_input.setReadOnly(True)
-            tgt_btn = QPushButton("Parcourir Cible")
-            tgt_btn.clicked.connect(self._pick_target)
-            tgt_row.addWidget(QLabel("Cible :"))
-            tgt_row.addWidget(self.tgt_input)
-            tgt_row.addWidget(tgt_btn)
-            layout.addLayout(tgt_row)
+        def _build_ui(self) -> None:
+            central = QWidget()
+            root_layout = QVBoxLayout(central)
+            root_layout.setContentsMargins(0, 0, 0, 0)
+            root_layout.setSpacing(0)
 
-            splitter = QSplitter()
-            sidebar = QWidget()
-            side_layout = QVBoxLayout(sidebar)
-            side_layout.addWidget(QLabel("Extractor"))
+            # Header bar
+            header = QFrame()
+            header.setObjectName("HeaderBar")
+            h_layout = QHBoxLayout(header)
+            h_layout.setContentsMargins(20, 12, 20, 12)
+            brand_col = QVBoxLayout()
+            brand_col.setSpacing(1)
+            title = QLabel("MioPort Studio")
+            title.setObjectName("BrandTitle")
+            sub = QLabel("Extraction APK atomique • Analyse croisee MIO Kitchen • Magisk & ROM cible (100% Offline)")
+            sub.setObjectName("BrandSub")
+            brand_col.addWidget(title)
+            brand_col.addWidget(sub)
+            h_layout.addLayout(brand_col)
+            h_layout.addStretch(1)
+
+            self.offline_pill = QLabel("● 100% OFFLINE")
+            self.offline_pill.setObjectName("MetaBadge")
+            self.offline_pill.setStyleSheet(
+                "background-color: #064e3b; color: #6ee7b7; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 700;"
+            )
+            h_layout.addWidget(self.offline_pill)
+            root_layout.addWidget(header)
+
+            # Body
+            body = QWidget()
+            body_layout = QVBoxLayout(body)
+            body_layout.setContentsMargins(16, 14, 16, 12)
+            body_layout.setSpacing(12)
+
+            # Top Project Cards
+            proj_row = QHBoxLayout()
+            proj_row.setSpacing(12)
+
+            src_card = QFrame()
+            src_card.setObjectName("Card")
+            sc_layout = QHBoxLayout(src_card)
+            sc_layout.setContentsMargins(14, 10, 14, 10)
+            sc_info = QVBoxLayout()
+            sc_info.setSpacing(3)
+            sc_t = QLabel("PROJET SOURCE (MIO KITCHEN)")
+            sc_t.setObjectName("CardTitle")
+            self.src_path_lbl = QLabel("Aucun projet selectionne")
+            self.src_path_lbl.setObjectName("PathLabel")
+            self.src_meta_lbl = QLabel("Cliquez sur Parcourir pour indexer les APKs & bibliotheques")
+            self.src_meta_lbl.setObjectName("BrandSub")
+            sc_info.addWidget(sc_t)
+            sc_info.addWidget(self.src_path_lbl)
+            sc_info.addWidget(self.src_meta_lbl)
+            sc_layout.addLayout(sc_info, 1)
+            self.src_btn = QPushButton("Parcourir Source")
+            self.src_btn.setObjectName("PrimaryBtn")
+            self.src_btn.clicked.connect(self._pick_source)
+            sc_layout.addWidget(self.src_btn)
+            proj_row.addWidget(src_card, 1)
+
+            tgt_card = QFrame()
+            tgt_card.setObjectName("Card")
+            tc_layout = QHBoxLayout(tgt_card)
+            tc_layout.setContentsMargins(14, 10, 14, 10)
+            tc_info = QVBoxLayout()
+            tc_info.setSpacing(3)
+            tc_t = QLabel("ROM CIBLE (REFERENCE / PORTAGE)")
+            tc_t.setObjectName("CardTitle")
+            self.tgt_path_lbl = QLabel("Aucune cible selectionnee (optionnel pour extraction brute)")
+            self.tgt_path_lbl.setObjectName("PathLabel")
+            self.tgt_meta_lbl = QLabel("Active l'analyse croisee, le diagnostic 6 domaines et le patch cible")
+            self.tgt_meta_lbl.setObjectName("BrandSub")
+            tc_info.addWidget(tc_t)
+            tc_info.addWidget(self.tgt_path_lbl)
+            tc_info.addWidget(self.tgt_meta_lbl)
+            tc_layout.addLayout(tc_info, 1)
+            self.tgt_btn = QPushButton("Parcourir Cible")
+            self.tgt_btn.clicked.connect(self._pick_target)
+            tc_layout.addWidget(self.tgt_btn)
+            proj_row.addWidget(tgt_card, 1)
+            body_layout.addLayout(proj_row)
+
+            # Main Splitter: Left Extractor + Right Workspace
+            splitter = QSplitter(Qt.Orientation.Horizontal)
+
+            # Sidebar Extractor
+            sidebar = QFrame()
+            sidebar.setObjectName("Sidebar")
+            s_layout = QVBoxLayout(sidebar)
+            s_layout.setContentsMargins(12, 12, 12, 12)
+            s_layout.setSpacing(8)
+
+            s_head = QHBoxLayout()
+            s_title = QLabel("EXTRACTOR")
+            s_title.setObjectName("CardTitle")
+            self.apk_count_lbl = QLabel("0 APK")
+            self.apk_count_lbl.setObjectName("MetaBadge")
+            s_head.addWidget(s_title)
+            s_head.addStretch(1)
+            s_head.addWidget(self.apk_count_lbl)
+            s_layout.addLayout(s_head)
+
             self.search_input = QLineEdit()
-            self.search_input.setPlaceholderText("Rechercher un APK (nom, package, chemin)...")
+            self.search_input.setPlaceholderText("Rechercher (nom, package, chemin)...")
+            self.search_input.setClearButtonEnabled(True)
             self.search_input.textChanged.connect(self._filter_apks)
-            side_layout.addWidget(self.search_input)
+            s_layout.addWidget(self.search_input)
+
+            self.part_filter = QComboBox()
+            self.part_filter.addItem("Toutes les partitions", "")
+            self.part_filter.currentIndexChanged.connect(lambda _: self._filter_apks(self.search_input.text()))
+            s_layout.addWidget(self.part_filter)
+
             self.apk_list = QListWidget()
-            self.apk_list.currentRowChanged.connect(self._inspect_selected)
-            side_layout.addWidget(self.apk_list)
+            self.apk_list.setUniformItemSizes(False)
+            self.apk_list.currentRowChanged.connect(self._on_apk_selected)
+            s_layout.addWidget(self.apk_list, 1)
             splitter.addWidget(sidebar)
 
+            # Right Workspace
             right = QWidget()
-            right_layout = QVBoxLayout(right)
-            self.synth_check = QCheckBox("Inclure les fichiers compagnons generes automatiquement (XML, sepolicy, props, linker)")
+            r_layout = QVBoxLayout(right)
+            r_layout.setContentsMargins(0, 0, 0, 0)
+            r_layout.setSpacing(10)
+
+            # Selected APK Summary Card
+            summary_card = QFrame()
+            summary_card.setObjectName("Card")
+            sum_l = QVBoxLayout(summary_card)
+            sum_l.setContentsMargins(14, 10, 14, 10)
+            sum_l.setSpacing(6)
+
+            top_sum = QHBoxLayout()
+            name_col = QVBoxLayout()
+            name_col.setSpacing(1)
+            self.sel_title_lbl = QLabel("Selectionnez un APK dans la barre laterale")
+            self.sel_title_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #f8fafc;")
+            self.sel_sub_lbl = QLabel("Le moteur resout automatiquement splits, libs ELF (32/64 + APEX), JARs, XML, init, VINTF, RRO et sepolicy.")
+            self.sel_sub_lbl.setObjectName("BrandSub")
+            name_col.addWidget(self.sel_title_lbl)
+            name_col.addWidget(self.sel_sub_lbl)
+            top_sum.addLayout(name_col, 1)
+
+            self.diag_btn = QPushButton("Diagnostic 6 domaines")
+            self.diag_btn.clicked.connect(self._run_diagnostic)
+            top_sum.addWidget(self.diag_btn)
+            sum_l.addLayout(top_sum)
+
+            pills_row = QHBoxLayout()
+            pills_row.setSpacing(8)
+            self.pill_deps = QLabel("Fichiers : 0")
+            self.pill_deps.setObjectName("StatPill")
+            self.pill_libs = QLabel("Libs .so : 0")
+            self.pill_libs.setObjectName("StatPill")
+            self.pill_size = QLabel("Volume : 0 o")
+            self.pill_size.setObjectName("StatPill")
+            self.pill_risk = QLabel("Conflits vendor : 0")
+            self.pill_risk.setObjectName("StatPill")
+            for p in (self.pill_deps, self.pill_libs, self.pill_size, self.pill_risk):
+                pills_row.addWidget(p)
+            pills_row.addStretch(1)
+            self.synth_check = QCheckBox("Synthetiser les fichiers compagnons (XML / sepolicy / props / linker)")
             self.synth_check.setChecked(True)
-            right_layout.addWidget(self.synth_check)
+            self.synth_check.toggled.connect(self._refresh_companions)
+            pills_row.addWidget(self.synth_check)
+            sum_l.addLayout(pills_row)
 
-            self.detail_view = QTextEdit()
-            self.detail_view.setReadOnly(True)
-            right_layout.addWidget(self.detail_view)
+            self.unresolved_banner = QLabel("")
+            self.unresolved_banner.setObjectName("WarnBanner")
+            self.unresolved_banner.setWordWrap(True)
+            self.unresolved_banner.setVisible(False)
+            sum_l.addWidget(self.unresolved_banner)
 
-            actions = QHBoxLayout()
-            diag_btn = QPushButton("Diagnostic complet (6 domaines)")
-            diag_btn.clicked.connect(self._run_diagnostic)
-            magisk_btn = QPushButton("Exporter Module Magisk (.zip)")
-            magisk_btn.clicked.connect(self._export_magisk)
-            inject_btn = QPushButton("Injecter dans la Cible (Atomique)")
-            inject_btn.clicked.connect(self._inject_target)
-            log_btn = QPushButton("Exporter les Logs")
-            log_btn.clicked.connect(self._export_logs)
-            actions.addWidget(diag_btn)
-            actions.addWidget(magisk_btn)
-            actions.addWidget(inject_btn)
-            actions.addWidget(log_btn)
-            right_layout.addLayout(actions)
+            r_layout.addWidget(summary_card)
+
+            # Tabs
+            self.tabs = QTabWidget()
+
+            # Tab 1: Dependencies
+            self.deps_table = self._make_table(["Type", "Partition", "Chemin relatif", "Taille", "ABI", "Requis par"])
+            self.tabs.addTab(self.deps_table, "Dependances (0)")
+
+            # Tab 2: Cross Analysis
+            self.cross_table = self._make_table(["Action", "Risque", "Partition", "Chemin relatif", "Cible", "Detail"])
+            self.tabs.addTab(self.cross_table, "Analyse croisee (0)")
+
+            # Tab 3: Diagnostic 6 domains
+            self.diag_table = self._make_table(["Statut", "Domaine", "Verification", "Source", "Cible", "Detail"])
+            self.tabs.addTab(self.diag_table, "Diagnostic (0)")
+
+            # Tab 4: Companion Files preview
+            comp_widget = QWidget()
+            comp_layout = QHBoxLayout(comp_widget)
+            comp_layout.setContentsMargins(10, 10, 10, 10)
+            comp_layout.setSpacing(10)
+            self.comp_list = QListWidget()
+            self.comp_list.currentRowChanged.connect(self._preview_companion)
+            self.comp_preview = QTextEdit()
+            self.comp_preview.setReadOnly(True)
+            comp_layout.addWidget(self.comp_list, 1)
+            comp_layout.addWidget(self.comp_preview, 2)
+            self.tabs.addTab(comp_widget, "Fichiers compagnons (0)")
+
+            # Tab 5: Live Logs
+            self.log_view = QTextEdit()
+            self.log_view.setReadOnly(True)
+            self.tabs.addTab(self.log_view, "Journaux")
+
+            r_layout.addWidget(self.tabs, 1)
+
+            # Action Bar
+            action_bar = QHBoxLayout()
+            action_bar.setSpacing(10)
+            self.extract_btn = QPushButton("Extraire tout (dossier)")
+            self.extract_btn.setObjectName("PrimaryBtn")
+            self.extract_btn.clicked.connect(self._export_raw)
+
+            self.magisk_btn = QPushButton("Generer Module Magisk (.zip)")
+            self.magisk_btn.setObjectName("SuccessBtn")
+            self.magisk_btn.clicked.connect(self._export_magisk)
+
+            self.inject_btn = QPushButton("Injecter dans la Cible (Atomique)")
+            self.inject_btn.setObjectName("WarnBtn")
+            self.inject_btn.clicked.connect(self._inject_target)
+
+            self.log_btn = QPushButton("Exporter Logs")
+            self.log_btn.clicked.connect(self._export_logs)
+
+            action_bar.addWidget(self.extract_btn)
+            action_bar.addWidget(self.magisk_btn)
+            action_bar.addWidget(self.inject_btn)
+            action_bar.addStretch(1)
+            action_bar.addWidget(self.log_btn)
+            r_layout.addLayout(action_bar)
+
             splitter.addWidget(right)
-            splitter.setSizes([380, 900])
-            layout.addWidget(splitter)
+            splitter.setStretchFactor(0, 0)
+            splitter.setStretchFactor(1, 1)
+            splitter.setSizes([360, 980])
+            body_layout.addWidget(splitter, 1)
 
-            self.setCentralWidget(root)
+            root_layout.addWidget(body, 1)
 
-        def _show_error(self, title: str, exc: Exception) -> None:
-            self.logger.log("ERROR", title, str(exc))
-            QMessageBox.critical(self, f"MioPort Studio — {title}", str(exc))
+            # Bottom status bar
+            status_frame = QFrame()
+            status_frame.setObjectName("StatusBarFrame")
+            st_layout = QHBoxLayout(status_frame)
+            st_layout.setContentsMargins(16, 6, 16, 6)
+            self.status_lbl = QLabel("Pret — Selectionnez un projet MIO Kitchen source.")
+            self.status_lbl.setObjectName("BrandSub")
+            self.progress_bar = QProgressBar()
+            self.progress_bar.setRange(0, 1)
+            self.progress_bar.setValue(0)
+            self.progress_bar.setFixedWidth(220)
+            self.progress_bar.setVisible(False)
+            st_layout.addWidget(self.status_lbl, 1)
+            st_layout.addWidget(self.progress_bar)
+            root_layout.addWidget(status_frame)
+
+            self.setCentralWidget(central)
+
+        def _make_table(self, headers: list[str]) -> QTableWidget:
+            table = QTableWidget(0, len(headers))
+            table.setHorizontalHeaderLabels(headers)
+            table.setAlternatingRowColors(True)
+            table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+            table.verticalHeader().setVisible(False)
+            table.horizontalHeader().setStretchLastSection(True)
+            table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+            return table
+
+        def _start_task(self, label: str, fn, on_done, on_fail=None) -> None:
+            self._set_busy(True, label)
+            thread = QThread(self)
+            worker = _TaskWorker(fn)
+            worker.moveToThread(thread)
+            thread.started.connect(worker.run)
+            worker.progress.connect(lambda msg: self.status_lbl.setText(msg))
+
+            def _cleanup() -> None:
+                thread.quit()
+                thread.wait()
+                self._workers = [(t, w) for (t, w) in self._workers if t is not thread]
+                if not self._workers:
+                    self._set_busy(False, "Pret.")
+
+            def _handle_ok(res) -> None:
+                _cleanup()
+                on_done(res)
+
+            def _handle_err(err_msg: str) -> None:
+                _cleanup()
+                if on_fail:
+                    on_fail(err_msg)
+                else:
+                    self._append_log("ERROR", "TASK", err_msg)
+                    QMessageBox.critical(self, "MioPort Studio — Erreur", err_msg)
+
+            worker.finished.connect(_handle_ok)
+            worker.failed.connect(_handle_err)
+            self._workers.append((thread, worker))
+            thread.start()
+
+        def _set_busy(self, busy: bool, message: str) -> None:
+            self.status_lbl.setText(message)
+            self.progress_bar.setVisible(busy)
+            if busy:
+                self.progress_bar.setRange(0, 0)
+            else:
+                self.progress_bar.setRange(0, 1)
+                self.progress_bar.setValue(0)
+            self._refresh_action_states()
+
+        def _refresh_action_states(self) -> None:
+            has_deps = bool(self.report.items)
+            has_analysis = bool(self.analysis)
+            has_both = bool(self.source_project and self.target_project)
+            self.extract_btn.setEnabled(has_deps and bool(self.source_project))
+            self.magisk_btn.setEnabled(has_analysis and bool(self.selected_apk))
+            self.inject_btn.setEnabled(has_analysis and bool(self.target_project) and bool(self.selected_apk))
+            self.diag_btn.setEnabled(has_both)
+
+        def _append_log(self, level: str, phase: str, msg: str, detail: str = "") -> None:
+            self.logger.log(level, phase, msg, detail)
+            rec = self.logger.records[-1]
+            color = {"ERROR": "#f87171", "WARN": "#fbbf24"}.get(rec.level, "#93c5fd")
+            line = f'<span style="color:#64748b">{rec.timestamp[11:19]}</span> <span style="color:{color};font-weight:700">[{rec.level}]</span> <b>[{rec.phase}]</b> {rec.message}'
+            if detail:
+                line += f' <span style="color:#94a3b8">| {detail}</span>'
+            self.log_view.append(line)
 
         def _pick_source(self) -> None:
             folder = QFileDialog.getExistingDirectory(self, "Selectionner le projet MIO Kitchen source")
             if not folder:
                 return
-            try:
-                self.source_project = load_mio_project(Path(folder))
-                self.apks = scan_apks(self.source_project)
-                self.src_input.setText(folder)
+            self.src_path_lbl.setText(folder)
+            self.src_meta_lbl.setText("Indexation en cours (arriere-plan)...")
+
+            def _job(emit):
+                proj = load_mio_project(Path(folder))
+                apks = scan_apks(proj, compute_sha=False, progress_cb=emit)
+                idx = build_project_index(proj, apks=apks, progress_cb=emit)
+                return proj, apks, idx
+
+            def _done(result) -> None:
+                proj, apks, idx = result
+                self.source_project = proj
+                self.apks = apks
+                self.source_index = idx
                 self.selected_apk = None
+                self.report = ExtractionReport()
                 self.analysis = []
+                self.src_meta_lbl.setText(
+                    f"{len(proj.partitions)} partitions ({', '.join(proj.partitions[:5])}) • {len(apks)} APKs • {len(idx.shared_libs)} libs indexees"
+                )
+                self.part_filter.blockSignals(True)
+                self.part_filter.clear()
+                self.part_filter.addItem("Toutes les partitions", "")
+                for part in proj.partitions:
+                    self.part_filter.addItem(part, part)
+                self.part_filter.blockSignals(False)
                 self._filter_apks(self.search_input.text())
-                self.logger.log("INFO", "SYNC", f"{len(self.apks)} APKs indexes depuis {folder}")
-            except Exception as exc:
-                self._show_error("Erreur Source", exc)
+                self._append_log("INFO", "SYNC", f"Source chargee : {len(apks)} APKs, {len(idx.shared_libs)} libs .so/APEX indexees", folder)
+                self._refresh_action_states()
+
+            QTimer.singleShot(0, lambda: self._start_task("Indexation du projet source...", _job, _done))
 
         def _pick_target(self) -> None:
             folder = QFileDialog.getExistingDirectory(self, "Selectionner la ROM cible MIO Kitchen")
             if not folder:
                 return
-            try:
-                self.target_project = load_mio_project(Path(folder))
-                self.tgt_input.setText(folder)
-                self.logger.log("INFO", "SYNC", f"ROM cible chargee: {folder}")
+            self.tgt_path_lbl.setText(folder)
+            self.tgt_meta_lbl.setText("Indexation de la cible en cours...")
+
+            def _job(emit):
+                proj = load_mio_project(Path(folder))
+                idx = build_project_index(proj, apks=[], progress_cb=emit)
+                return proj, idx
+
+            def _done(result) -> None:
+                proj, idx = result
+                self.target_project = proj
+                self.target_index = idx
+                self.tgt_meta_lbl.setText(
+                    f"{len(proj.partitions)} partitions ({', '.join(proj.partitions[:5])}) • {len(idx.shared_libs)} libs cible indexees"
+                )
+                self._append_log("INFO", "SYNC", f"ROM cible chargee : {proj.name} ({len(idx.shared_libs)} libs)", folder)
                 if self.selected_apk:
-                    self._inspect_selected(self.apk_list.currentRow())
-            except Exception as exc:
-                self._show_error("Erreur Cible", exc)
+                    self._start_analysis(self.selected_apk)
+                self._refresh_action_states()
+
+            QTimer.singleShot(0, lambda: self._start_task("Indexation de la ROM cible...", _job, _done))
 
         def _filter_apks(self, query: str) -> None:
             q = query.strip().lower()
+            part_sel = self.part_filter.currentData() or ""
+            self.apk_list.blockSignals(True)
             self.apk_list.clear()
+            count = 0
             for apk in self.apks:
-                if not q or q in apk.name.lower() or q in apk.package_name.lower() or q in apk.relative_path.lower():
-                    item = QListWidgetItem(f"[{apk.partition}] {apk.name} ({apk.package_name})")
-                    item.setData(Qt.ItemDataRole.UserRole, apk.relative_path)
-                    self.apk_list.addItem(item)
+                if part_sel and apk.partition != part_sel:
+                    continue
+                if q and not (q in apk.name.lower() or q in apk.package_name.lower() or q in apk.relative_path.lower()):
+                    continue
+                abi_txt = f" • {'/'.join(apk.abis)}" if apk.abis else ""
+                item = QListWidgetItem(f"{apk.name}\n{apk.package_name}  [{apk.partition}/{apk.app_type}{abi_txt}]")
+                item.setData(Qt.ItemDataRole.UserRole, apk.relative_path)
+                item.setToolTip(f"{apk.relative_path} ({_fmt_size(apk.size_bytes)})")
+                self.apk_list.addItem(item)
+                count += 1
+            self.apk_list.blockSignals(False)
+            self.apk_count_lbl.setText(f"{count} / {len(self.apks)} APK")
 
-        def _inspect_selected(self, row: int) -> None:
+        def _on_apk_selected(self, row: int) -> None:
             if row < 0 or not self.source_project:
                 return
-            widget_item = self.apk_list.item(row)
-            if widget_item is None:
+            item = self.apk_list.item(row)
+            if item is None:
                 return
-            rel_path = widget_item.data(Qt.ItemDataRole.UserRole)
+            rel_path = item.data(Qt.ItemDataRole.UserRole)
             apk = next((a for a in self.apks if a.relative_path == rel_path), None)
-            if not apk:
+            if apk is None:
                 return
             self.selected_apk = apk
-            try:
-                deps = resolve_dependency_closure(self.source_project, apk)
-                if self.target_project:
-                    self.analysis = cross_analyze(self.source_project, self.target_project, deps)
-                    lines = [
-                        f"Analyse croisee : {apk.name} ({apk.package_name})",
-                        f"Version : {apk.version_name or '?'} | SDK : {apk.min_sdk or '?'}/{apk.target_sdk or '?'} | {len(self.analysis)} elements",
-                        "",
-                    ]
-                    for item in self.analysis:
-                        lines.append(
-                            f"[{item.action.value}] ({item.risk}) {item.dependency.relative_path} — {item.reason}"
-                        )
-                    self.detail_view.setPlainText("\n".join(lines))
+            self._start_analysis(apk)
+
+        def _start_analysis(self, apk: ApkEntry) -> None:
+            if not self.source_project:
+                return
+            self._analyze_token += 1
+            token = self._analyze_token
+            src = self.source_project
+            src_idx = self.source_index
+            tgt = self.target_project
+            tgt_idx = self.target_index
+            want_synth = self.synth_check.isChecked()
+
+            self.sel_title_lbl.setText(f"{apk.name}  ({apk.package_name})")
+            self.sel_sub_lbl.setText(
+                f"Analyse en cours...  |  {apk.partition}/{apk.app_type}  |  SDK {apk.min_sdk or '?'}/{apk.target_sdk or '?'}"
+            )
+
+            def _job(emit):
+                rep = resolve_dependency_report(src, apk, project_index=src_idx, progress_cb=emit)
+                cross = cross_analyze(src, tgt, rep.items, target_index=tgt_idx) if tgt else []
+                comps = (
+                    build_real_companions(src, tgt, apk, include_init_rc=True)
+                    if (want_synth and tgt is not None)
+                    else []
+                )
+                return token, rep, cross, comps
+
+            def _done(res) -> None:
+                res_token, rep, cross, comps = res
+                if res_token != self._analyze_token:
+                    return
+                self.report = rep
+                self.analysis = cross
+                self.companions = comps
+                self._render_extraction(apk, rep, cross, comps)
+                self._append_log(
+                    "INFO",
+                    "EXTRACT",
+                    f"{apk.name} : {len(rep.items)} fichiers resolus ({len(rep.sibling_apks)} splits/compagnons, {len(rep.unresolved_libs)} non resolues)",
+                    apk.relative_path,
+                )
+                self._refresh_action_states()
+
+            self._start_task(f"Extraction & analyse de {apk.name}...", _job, _done)
+
+        def _render_extraction(
+            self,
+            apk: ApkEntry,
+            rep: ExtractionReport,
+            cross: list[CrossAnalysisItem],
+            comps: list[CompanionFile],
+        ) -> None:
+            total_size = sum(d.size_bytes for d in rep.items)
+            lib_count = sum(1 for d in rep.items if d.kind.value == "native_lib")
+            vendor_conflicts = sum(1 for a in cross if a.action == PortAction.CONFLICT_VENDOR)
+
+            self.sel_sub_lbl.setText(
+                f"{apk.partition}/{apk.app_type}  •  v{apk.version_name or '?'}  •  SDK {apk.min_sdk or '?'}/{apk.target_sdk or '?'}  •  Permissions : {len(apk.uses_permissions)}  •  uses-library : {', '.join(apk.uses_libraries) or 'aucune'}"
+            )
+            self.pill_deps.setText(f"Fichiers : {len(rep.items)}")
+            self.pill_libs.setText(f"Libs .so : {lib_count}")
+            self.pill_size.setText(f"Volume : {_fmt_size(total_size)}")
+            self.pill_risk.setText(f"Conflits vendor : {vendor_conflicts}")
+
+            if rep.unresolved_libs:
+                shown = ", ".join(rep.unresolved_libs[:10])
+                more = f" (+{len(rep.unresolved_libs) - 10})" if len(rep.unresolved_libs) > 10 else ""
+                self.unresolved_banner.setText(
+                    f"⚠ Bibliotheques DT_NEEDED introuvables dans la source ({len(rep.unresolved_libs)}) : {shown}{more}"
+                )
+                self.unresolved_banner.setVisible(True)
+            else:
+                self.unresolved_banner.setVisible(False)
+
+            # Table 1: Dependencies
+            self.deps_table.setRowCount(len(rep.items))
+            for r, d in enumerate(rep.items):
+                vals = [
+                    d.kind.value.upper(),
+                    d.partition,
+                    d.relative_path,
+                    _fmt_size(d.size_bytes),
+                    d.abi or "-",
+                    ", ".join(d.needed_by[:2]),
+                ]
+                for c, v in enumerate(vals):
+                    cell = QTableWidgetItem(v)
+                    if d.is_vendor and c == 1:
+                        cell.setForeground(QColor("#fbbf24"))
+                    self.deps_table.setItem(r, c, cell)
+            self.deps_table.resizeColumnsToContents()
+            self.tabs.setTabText(0, f"Dependances ({len(rep.items)})")
+
+            # Table 2: Cross analysis
+            self.cross_table.setRowCount(len(cross))
+            for r, a in enumerate(cross):
+                lbl, col = _action_label_and_color(a.action)
+                act_item = QTableWidgetItem(lbl)
+                act_item.setForeground(QColor(col))
+                risk_item = QTableWidgetItem(a.risk.upper())
+                if a.risk == "critical":
+                    risk_item.setForeground(QColor("#f87171"))
+                elif a.risk == "high":
+                    risk_item.setForeground(QColor("#fb923c"))
+                self.cross_table.setItem(r, 0, act_item)
+                self.cross_table.setItem(r, 1, risk_item)
+                self.cross_table.setItem(r, 2, QTableWidgetItem(a.dependency.partition))
+                self.cross_table.setItem(r, 3, QTableWidgetItem(a.dependency.relative_path))
+                tgt_txt = a.target_partition or "Absent"
+                self.cross_table.setItem(r, 4, QTableWidgetItem(tgt_txt))
+                self.cross_table.setItem(r, 5, QTableWidgetItem(a.reason))
+            self.cross_table.resizeColumnsToContents()
+            self.tabs.setTabText(1, f"Analyse croisee ({len(cross)})")
+
+            self._render_companions(comps)
+
+        def _render_companions(self, comps: list[CompanionFile]) -> None:
+            self.comp_list.clear()
+            for cf in comps:
+                it = QListWidgetItem(f"{cf.relative_path}\n{cf.purpose}")
+                self.comp_list.addItem(it)
+            self.tabs.setTabText(3, f"Fichiers compagnons ({len(comps)})")
+            if comps:
+                self.comp_list.setCurrentRow(0)
+            else:
+                self.comp_preview.setPlainText("Aucun fichier compagnon genere (chargez une cible ou activez la case de synthese).")
+
+        def _preview_companion(self, row: int) -> None:
+            if 0 <= row < len(self.companions):
+                self.comp_preview.setPlainText(self.companions[row].content)
+
+        def _refresh_companions(self) -> None:
+            if self.selected_apk and self.source_project and self.target_project:
+                if self.synth_check.isChecked():
+                    self.companions = build_real_companions(
+                        self.source_project, self.target_project, self.selected_apk, include_init_rc=True
+                    )
                 else:
-                    self.analysis = []
-                    lines = [
-                        f"Extraction : {apk.name} ({apk.package_name}) — {len(deps)} elements",
-                        f"Permissions detectees : {len(apk.uses_permissions)} | uses-library : {', '.join(apk.uses_libraries) or 'aucune'}",
-                        "",
-                    ]
-                    for d in deps:
-                        lines.append(f"[{d.kind.value}] {d.relative_path} ({d.size_bytes} o)")
-                    self.detail_view.setPlainText("\n".join(lines))
-            except Exception as exc:
-                self._show_error("Erreur Analyse", exc)
+                    self.companions = []
+                self._render_companions(self.companions)
 
         def _run_diagnostic(self) -> None:
             if not self.source_project or not self.target_project:
-                QMessageBox.information(self, "MioPort Studio", "Selectionnez d'abord une source et une cible.")
                 return
-            try:
-                checks = run_full_environment_diagnostic(self.source_project, self.target_project, self.selected_apk)
-                lines = [f"Diagnostic complet ({self.source_project.name} -> {self.target_project.name})", ""]
-                for c in checks:
-                    lines.append(f"[{c.status.upper()}] ({c.domain}) {c.title}")
-                    lines.append(f"  Source : {c.source_value} | Cible : {c.target_value}")
-                    lines.append(f"  Detail : {c.detail}")
-                    if c.suggested_file:
-                        lines.append(f"  Fichier recommande : {c.suggested_file}")
-                    lines.append("")
-                self.detail_view.setPlainText("\n".join(lines))
-                self.logger.log("INFO", "DIAG", f"{len(checks)} verifications executees")
-            except Exception as exc:
-                self._show_error("Erreur Diagnostic", exc)
+            src = self.source_project
+            tgt = self.target_project
+            apk = self.selected_apk
 
-        def _get_companions(self):
-            if not (self.synth_check.isChecked() and self.source_project and self.target_project and self.selected_apk):
-                return None
-            return build_real_companions(self.source_project, self.target_project, self.selected_apk, include_init_rc=True)
+            def _job(_emit):
+                return run_full_environment_diagnostic(src, tgt, apk)
+
+            def _done(checks: list[DiagnosticCheck]) -> None:
+                self.diagnostics = checks
+                self.diag_table.setRowCount(len(checks))
+                color_map = {"ok": "#10b981", "warn": "#f59e0b", "critical": "#ef4444"}
+                for r, c in enumerate(checks):
+                    st = QTableWidgetItem(c.status.upper())
+                    st.setForeground(QColor(color_map.get(c.status, "#cbd5e1")))
+                    self.diag_table.setItem(r, 0, st)
+                    self.diag_table.setItem(r, 1, QTableWidgetItem(c.domain))
+                    self.diag_table.setItem(r, 2, QTableWidgetItem(c.title))
+                    self.diag_table.setItem(r, 3, QTableWidgetItem(c.source_value))
+                    self.diag_table.setItem(r, 4, QTableWidgetItem(c.target_value))
+                    self.diag_table.setItem(r, 5, QTableWidgetItem(c.detail))
+                self.diag_table.resizeColumnsToContents()
+                self.tabs.setTabText(2, f"Diagnostic ({len(checks)})")
+                self.tabs.setCurrentIndex(2)
+                self._append_log("INFO", "DIAG", f"Diagnostic 6 domaines termine ({len(checks)} verifications)")
+
+            self._start_task("Execution du diagnostic 6 domaines...", _job, _done)
+
+        def _export_raw(self) -> None:
+            if not self.source_project or not self.report.items:
+                return
+            folder = QFileDialog.getExistingDirectory(self, "Dossier de destination pour l'extraction complete")
+            if not folder:
+                return
+            src = self.source_project
+            items = list(self.report.items)
+            comps = list(self.companions) if self.synth_check.isChecked() else None
+
+            def _job(emit):
+                return extract_raw_bundle(src, items, Path(folder), companion_files=comps, progress_cb=emit)
+
+            def _done(manifest) -> None:
+                self._append_log("INFO", "EXTRACT", f"Extraction complete ecrite ({manifest['total_files']} fichiers)", folder)
+                QMessageBox.information(
+                    self,
+                    "MioPort Studio",
+                    f"Extraction complete terminee !\n{manifest['total_files']} fichiers + manifest.json + SHA256SUMS dans :\n{folder}",
+                )
+
+            QTimer.singleShot(0, lambda: self._start_task("Extraction complete vers le dossier...", _job, _done))
 
         def _export_magisk(self) -> None:
             if not self.analysis or not self.selected_apk:
-                QMessageBox.information(self, "MioPort Studio", "Selectionnez d'abord une source, une cible et un APK.")
                 return
             default_zip = f"MioPort-{self.selected_apk.name}.zip"
             dest, _ = QFileDialog.getSaveFileName(self, "Enregistrer le module Magisk", default_zip, "ZIP (*.zip)")
             if not dest:
                 return
-            try:
-                companions = self._get_companions()
-                build_magisk_module(
-                    f"mioport_{self.selected_apk.package_name}",
-                    f"MioPort {self.selected_apk.name}",
+            apk = self.selected_apk
+            analysis = list(self.analysis)
+            comps = list(self.companions) if self.synth_check.isChecked() else None
+
+            def _job(_emit):
+                return build_magisk_module(
+                    f"mioport_{apk.package_name}",
+                    f"MioPort {apk.name}",
                     "MioPort Studio",
-                    self.analysis,
+                    analysis,
                     Path(dest),
-                    companion_files=companions,
+                    companion_files=comps,
                 )
-                self.logger.log("INFO", "MAGISK", f"Module cree: {dest}")
-                QMessageBox.information(self, "MioPort Studio", f"Module Magisk genere :\n{dest}")
-            except Exception as exc:
-                self._show_error("Erreur Export Magisk", exc)
+
+            def _done(out_path) -> None:
+                self._append_log("INFO", "MAGISK", f"Module Magisk cree : {out_path}")
+                QMessageBox.information(self, "MioPort Studio", f"Module Magisk genere :\n{out_path}")
+
+            QTimer.singleShot(0, lambda: self._start_task("Generation du module Magisk...", _job, _done))
 
         def _inject_target(self) -> None:
             if not self.target_project or not self.analysis or not self.selected_apk:
-                QMessageBox.information(self, "MioPort Studio", "Selectionnez d'abord une source, une cible et un APK.")
                 return
             bkp = QFileDialog.getExistingDirectory(self, "Dossier de sauvegarde rollback")
             if not bkp:
                 return
-            try:
-                companions = self._get_companions()
-                manifest = inject_into_target(
-                    self.target_project, self.analysis, Path(bkp), companion_files=companions
-                )
-                self.logger.log("INFO", "TARGET", f"Injection terminee ({len(manifest['changes'])} fichiers)")
+            tgt = self.target_project
+            analysis = list(self.analysis)
+            comps = list(self.companions) if self.synth_check.isChecked() else None
+
+            def _job(_emit):
+                return inject_into_target(tgt, analysis, Path(bkp), companion_files=comps)
+
+            def _done(manifest) -> None:
+                self._append_log("INFO", "TARGET", f"Injection atomique terminee ({len(manifest['changes'])} fichiers)", manifest["backup_dir"])
                 QMessageBox.information(
                     self,
                     "MioPort Studio",
-                    f"Injection atomique terminee ({len(manifest['changes'])} fichiers).\nRollback pret dans : {manifest['backup_dir']}",
+                    f"Injection atomique terminee ({len(manifest['changes'])} fichiers).\nRollback pret dans :\n{manifest['backup_dir']}",
                 )
-            except Exception as exc:
-                self._show_error("Erreur Injection", exc)
+
+            QTimer.singleShot(0, lambda: self._start_task("Injection atomique dans la cible...", _job, _done))
 
         def _export_logs(self) -> None:
             folder = QFileDialog.getExistingDirectory(self, "Exporter les journaux dans...")
@@ -278,11 +1071,15 @@ def launch() -> None:
                 p = self.logger.export_log(Path(folder), "log")
                 self.logger.export_log(Path(folder), "json")
                 self.logger.export_log(Path(folder), "md")
+                self._append_log("INFO", "LOGS", f"Journaux exportes dans {folder}")
                 QMessageBox.information(self, "MioPort Studio", f"Journaux exportes (.log/.json/.md) :\n{p}")
             except Exception as exc:
-                self._show_error("Erreur Export Logs", exc)
+                self._append_log("ERROR", "LOGS", str(exc))
+                QMessageBox.critical(self, "MioPort Studio — Erreur", str(exc))
 
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(_DARK_QSS)
     app.setDesktopFileName("mioport-studio")
     win = MioPortWindow()
     win.show()

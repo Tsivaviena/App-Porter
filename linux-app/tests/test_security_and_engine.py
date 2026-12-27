@@ -5,11 +5,17 @@ import tempfile
 import unittest
 import zipfile
 
-from mioport.apk_extractor import resolve_dependency_closure, scan_apks
+from mioport.apk_extractor import (
+    build_project_index,
+    extract_raw_bundle,
+    resolve_dependency_closure,
+    resolve_dependency_report,
+    scan_apks,
+)
 from mioport.axml_parser import parse_axml_manifest
 from mioport.cli import main as cli_main
 from mioport.cross_analyzer import cross_analyze
-from mioport.elf_reader import parse_elf_bytes
+from mioport.elf_reader import parse_elf_bytes, parse_elf_stream
 from mioport.env_diagnostic import run_full_environment_diagnostic
 from mioport.file_synthesizer import synthesize_companion_files
 from mioport.framework_analyzer import collect_vintf_interfaces, parse_build_prop
@@ -295,6 +301,77 @@ class SecurityAndSyncTests(unittest.TestCase):
         root = ET.fromstring(sys_xml)
         self.assertEqual(root.find("hidden-api-whitelisted-app").attrib["package"], 'com.evil"app')
         self.assertNotIn('package="com.evil"app"', sys_xml)
+
+    def test_seek_elf_and_deep_extraction_bundle(self) -> None:
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "src"
+            tgt = base / "tgt"
+            out_dir = base / "extracted"
+
+            app_dir = src / "system_ext" / "priv-app" / "OpticaCamera"
+            app_dir.mkdir(parents=True)
+            (src / "system_ext" / "apex" / "com.android.camera" / "lib64").mkdir(parents=True)
+            (src / "system_ext" / "etc").mkdir(parents=True)
+            (src / "system_ext" / "etc" / "camera").mkdir(parents=True)
+
+            elf_main = _build_minimal_elf64_arm64("libapex_cam.so", "liboptica.so")
+            elf_apex = _build_minimal_elf64_arm64("libmissing_vendor.so", "libapex_cam.so")
+
+            # Verify seek-based ELF stream matches byte parser
+            stream_info = parse_elf_stream(io.BytesIO(elf_main), len(elf_main))
+            self.assertEqual(stream_info.needed, ["libapex_cam.so"])
+            self.assertEqual(stream_info.abi, "arm64-v8a")
+
+            (src / "system_ext" / "apex" / "com.android.camera" / "lib64" / "libapex_cam.so").write_bytes(elf_apex)
+            (src / "system_ext" / "etc" / "public.libraries-cam.txt").write_text("libapex_cam.so\n")
+            (src / "system_ext" / "etc" / "camera" / "camera_config.json").write_text("{}")
+
+            with zipfile.ZipFile(app_dir / "OpticaCamera.apk", "w") as zf:
+                zf.writestr("AndroidManifest.xml", _build_minimal_axml("org.lineageos.aperture", "android.permission.CAMERA"))
+                zf.writestr("lib/arm64-v8a/liboptica.so", elf_main)
+            # Split APK in same directory
+            with zipfile.ZipFile(app_dir / "split_config.arm64_v8a.apk", "w") as zf:
+                zf.writestr("AndroidManifest.xml", _build_minimal_axml("org.lineageos.aperture", "android.permission.CAMERA"))
+
+            # Target has same lib moved to product/lib64/
+            (tgt / "product" / "lib64").mkdir(parents=True)
+            (tgt / "product" / "lib64" / "libapex_cam.so").write_bytes(elf_apex)
+
+            src_proj = load_mio_project(src)
+            tgt_proj = load_mio_project(tgt)
+            apks = scan_apks(src_proj, compute_sha=False)
+            self.assertEqual(apks[0].sha256, "")
+            src_idx = build_project_index(src_proj, apks=apks)
+            tgt_idx = build_project_index(tgt_proj, apks=[])
+
+            cam_apk = next(a for a in apks if a.name == "OpticaCamera")
+            rep = resolve_dependency_report(src_proj, cam_apk, project_index=src_idx)
+            paths = {d.relative_path for d in rep.items}
+            self.assertIn("system_ext/priv-app/OpticaCamera/split_config.arm64_v8a.apk", paths)
+            self.assertIn("system_ext/apex/com.android.camera/lib64/libapex_cam.so", paths)
+            self.assertIn("system_ext/etc/public.libraries-cam.txt", paths)
+            self.assertIn("system_ext/etc/camera/camera_config.json", paths)
+            self.assertIn("libmissing_vendor.so", rep.unresolved_libs)
+
+            analysis = cross_analyze(src_proj, tgt_proj, rep.items, target_index=tgt_idx)
+            apex_item = next(a for a in analysis if a.dependency.relative_path.endswith("libapex_cam.so"))
+            self.assertEqual(apex_item.action, PortAction.SKIP_IDENTICAL)
+            self.assertEqual(apex_item.target_partition, "product")
+
+            manifest = extract_raw_bundle(src_proj, rep.items, out_dir)
+            self.assertTrue((out_dir / "manifest.json").is_file())
+            self.assertTrue((out_dir / "SHA256SUMS").is_file())
+            self.assertGreaterEqual(manifest["total_files"], 5)
+
+            rc = cli_main([
+                "extract", str(src),
+                "--package", "OpticaCamera",
+                "--out-dir", str(base / "cli_ext"),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue((base / "cli_ext" / "manifest.json").is_file())
 
     def test_strictly_offline_no_network_imports(self) -> None:
         src_dir = Path(__file__).resolve().parent.parent / "src" / "mioport"

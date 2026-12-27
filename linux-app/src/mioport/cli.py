@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .apk_extractor import resolve_dependency_closure, scan_apks
+from .apk_extractor import extract_raw_bundle, resolve_dependency_closure, resolve_dependency_report, scan_apks
 from .cross_analyzer import cross_analyze
 from .env_diagnostic import diagnostics_to_dicts, run_full_environment_diagnostic
 from .file_synthesizer import CompanionFile, synthesize_companion_files, write_companion_files
@@ -80,6 +80,11 @@ def main(argv: list[str] | None = None) -> int:
     analyze_cmd.add_argument("target", type=Path)
     analyze_cmd.add_argument("--package", required=True)
 
+    extract_cmd = sub.add_parser("extract", help="Extraire l'APK et toutes ses dependances dans un dossier")
+    extract_cmd.add_argument("source", type=Path)
+    extract_cmd.add_argument("--package", required=True)
+    extract_cmd.add_argument("--out-dir", type=Path, required=True)
+
     port_cmd = sub.add_parser("port", help="Extraction + Portage vers Magisk et/ou Cible")
     port_cmd.add_argument("source", type=Path)
     port_cmd.add_argument("target", type=Path)
@@ -96,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "audit":
         print(
-            "Mode 100% offline verifie | Garde-fous : AXML manifest natif, parseur ELF 32/64 ABI-aware, "
+            "Mode 100% offline verifie | Garde-fous : AXML manifest natif, parseur ELF 32/64 seek-based ABI-aware, "
             "fusion XML anti-XXE, Zip-Slip, symlink escape, shlex.quote, SHA-256, OAT drift, VNDK guard, "
             "rollback atomique fsync, diagnostic framework/VINTF."
         )
@@ -130,6 +135,32 @@ def main(argv: list[str] | None = None) -> int:
             )
             written = write_companion_files(args.out_dir, companions)
             print(json.dumps([str(p) for p in written], indent=2, ensure_ascii=False))
+            return 0
+
+        if args.command == "extract":
+            src = load_mio_project(args.source)
+            apks = scan_apks(src)
+            selected = next(
+                (a for a in apks if a.package_name == args.package or a.name == args.package),
+                None,
+            )
+            if not selected:
+                print(f"APK introuvable: {args.package}", file=sys.stderr)
+                return 2
+            report = resolve_dependency_report(src, selected)
+            manifest = extract_raw_bundle(src, report.items, args.out_dir)
+            print(
+                json.dumps(
+                    {
+                        "total_files": manifest["total_files"],
+                        "sibling_apks": report.sibling_apks,
+                        "unresolved_libs": report.unresolved_libs,
+                        "out_dir": str(args.out_dir),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
             return 0
 
         if args.command in ("analyze", "port"):
