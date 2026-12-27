@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Optional
 
 from .apk_extractor import ProjectIndex
+from .framework_analyzer import is_core_framework_file
 from .mio_sync import normalize_partition_root
 from .models import (
     CrossAnalysisItem,
@@ -50,6 +51,9 @@ def cross_analyze(
 
         tgt_sha = sha256_file(tgt_path) if tgt_exists else None
         merged_content: str | None = None
+        dep_filename = Path(dep.relative_path).name
+        is_fw_path = "/framework/" in dep.relative_path
+        is_core_fw = is_fw_path and is_core_framework_file(dep_filename)
 
         if dep.kind == DependencyKind.OAT_ARTIFACT:
             action = PortAction.STRIP_OAT
@@ -62,6 +66,10 @@ def cross_analyze(
                 reason = f"Identique bit-a-bit (SHA-256) deja present dans {tgt_part} (cible)."
             else:
                 reason = "Identique bit-a-bit (SHA-256) dans la ROM cible."
+        elif is_core_fw:
+            action = PortAction.MANUAL_REVIEW
+            risk = "critical"
+            reason = "Framework OS coeur : NE JAMAIS ecraser (risque bootloop). Conserver la version cible."
         elif dep.is_vendor and tgt_exists and tgt_sha != src_sha:
             action = PortAction.CONFLICT_VENDOR
             risk = "critical"
@@ -86,14 +94,19 @@ def cross_analyze(
         elif tgt_exists and tgt_sha != src_sha:
             action = PortAction.REPLACE_SYSTEM_ONLY
             risk = "medium"
-            if tgt_part and tgt_part != dep.partition:
+            if is_fw_path:
+                reason = "Framework additif different dans la cible : tester la compatibilite via Magisk avant injection."
+            elif tgt_part and tgt_part != dep.partition:
                 reason = f"Version differente trouvee dans {tgt_part} (cible) : verification ABI/compatibilite."
             else:
                 reason = "Version differente presente dans la partition systeme cible."
         else:
             action = PortAction.INCLUDE_NEW
             risk = "low"
-            reason = "Absent de la cible : inclusion propre avec conservation fs_config et SELinux."
+            if is_fw_path:
+                reason = "Framework additif absent de la cible : inclusion propre avec conservation fs_config et SELinux."
+            else:
+                reason = "Absent de la cible : inclusion propre avec conservation fs_config et SELinux."
 
         results.append(
             CrossAnalysisItem(

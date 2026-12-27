@@ -85,6 +85,7 @@ def build_magisk_module(
                 PortAction.SKIP_IDENTICAL,
                 PortAction.STRIP_OAT,
                 PortAction.CONFLICT_VENDOR,
+                PortAction.MANUAL_REVIEW,
             ):
                 continue
 
@@ -139,6 +140,10 @@ def build_magisk_module(
                 continue
             if clean_rel == "system.prop":
                 extra_prop_lines.append(cf.content.strip())
+                continue
+            if "/" not in clean_rel and clean_rel.lower().endswith(".md"):
+                zf.writestr(clean_rel, cf.content.encode("utf-8"))
+                written_paths.add(clean_rel)
                 continue
             zip_rel = clean_rel if clean_rel.startswith("system/") else f"system/{clean_rel}"
             if zip_rel in written_paths:

@@ -13,6 +13,7 @@ from typing import Callable, Optional
 from .axml_parser import parse_apk_manifest
 from .elf_reader import parse_elf_bytes, read_elf_info
 from .file_synthesizer import CompanionFile
+from .framework_analyzer import FRAMEWORK_PARTITIONS, is_core_framework_file
 from .mio_sync import lookup_fs_config, normalize_partition_root, resolve_selinux_context
 from .models import ApkEntry, DependencyItem, DependencyKind, MioProject
 from .security import assert_safe_relative_path, atomic_write_bytes, atomic_write_text, safe_join, sha256_file
@@ -47,7 +48,24 @@ _CAMERA_COMPANION_PACKAGES = {
     "com.xiaomi.scanner",
 }
 _CAMERA_COMPANION_PREFIXES = ("com.xiaomi.camera.", "com.miui.camera.")
-_MIUI_FRAMEWORK_APKS = ("miuisystem.apk", "framework-ext-res.apk")
+_MIUI_FRAMEWORK_APKS = (
+    "miuisystem.apk",
+    "framework-ext-res.apk",
+    "miui.apk",
+    "miuix.apk",
+    "org.ifaa.android.manager.apk",
+)
+_MIUI_ADDITIVE_JAR_KEYWORDS = (
+    "miui-framework",
+    "miui-services",
+    "miui-cameraopt",
+    "camera_impl",
+    "com.xiaomi.camera",
+    "vendor.xiaomi.hardware.camera",
+    "androidx.camera.extensions",
+    "miuix",
+)
+_DEX_FW_SIGNATURES = (b"Lcom/xiaomi/", b"Lmiui/", b"Lmiuix/", b"Lorg/ifaa/")
 _EXTRA_APP_EXTS = {".jar", ".xml", ".json", ".bin", ".conf", ".txt"}
 
 
@@ -67,6 +85,9 @@ class ExtractionReport:
     items: list[DependencyItem] = field(default_factory=list)
     unresolved_libs: list[str] = field(default_factory=list)
     sibling_apks: list[str] = field(default_factory=list)
+    companion_apks: list[ApkEntry] = field(default_factory=list)
+    core_warnings: list[str] = field(default_factory=list)
+    dex_framework_refs: list[str] = field(default_factory=list)
 
 
 def read_elf_needed_and_soname(so_path: Path) -> tuple[list[str], Optional[str]]:
@@ -85,7 +106,7 @@ def scan_apks(
     seen_real: set[Path] = set()
     for partition in project.partitions:
         part_root = normalize_partition_root(project, partition)
-        for app_type in ("priv-app", "app", "overlay"):
+        for app_type in ("priv-app", "app", "overlay", "framework"):
             base = part_root / app_type
             if not base.is_dir():
                 continue
@@ -216,7 +237,7 @@ def build_project_index(
             ov_path = normalize_partition_root(project, a.partition) / rel_inside
             if ov_path.is_file():
                 overlays.setdefault(a.overlay_target_package, []).append((a.partition, ov_path))
-        else:
+        elif a.app_type != "framework":
             if a.package_name and a.package_name not in apks_by_pkg:
                 apks_by_pkg[a.package_name] = a
             for auth in a.provider_authorities:
@@ -325,6 +346,9 @@ def resolve_dependency_report(
     items: dict[str, DependencyItem] = {}
     unresolved: set[str] = set()
     sibling_apks: list[str] = []
+    resolved_companions: list[ApkEntry] = []
+    core_warnings: list[str] = []
+    dex_fw_refs: set[str] = set()
 
     def register(
         kind: DependencyKind,
@@ -365,6 +389,10 @@ def resolve_dependency_report(
         progress_cb(f"Analyse de {apk.name} ({apk.package_name})...")
 
     apk_rel = register(DependencyKind.APK, apk.partition, apk_path, "root")
+    if apk.app_type == "framework" and is_core_framework_file(apk_path.name):
+        core_warnings.append(
+            f"{apk_rel} est un APK framework OS coeur : NE JAMAIS ecraser sur la cible (risque de bootloop)."
+        )
     lib_index = project_index.shared_libs
     queue: deque[tuple[Path, str, bool]] = deque()
     visited_libs: set[tuple[bool, str]] = set()
@@ -488,17 +516,27 @@ def resolve_dependency_report(
             )
             queue.append((dep_path, dep_rel, effective_64))
 
-    # 3. Java <uses-library> framework JARs
+    # 3. Java <uses-library> framework JARs (protect core OS JARs from auto-injection)
     for jlib in apk.uses_libraries:
         match = project_index.java_libs.get(jlib)
         if match:
             j_part, j_path = match
-            register(DependencyKind.JAVA_LIB, j_part, j_path, f"{apk_rel} (uses-library)")
+            if is_core_framework_file(j_path.name):
+                core_warnings.append(
+                    f"{j_part}/framework/{j_path.name} reference via uses-library : framework OS coeur protege (ne pas ecraser)."
+                )
+            else:
+                register(DependencyKind.JAVA_LIB, j_part, j_path, f"{apk_rel} (uses-library)")
             continue
         for partition in project.partitions:
             jar_candidate = normalize_partition_root(project, partition) / "framework" / f"{jlib}.jar"
             if jar_candidate.is_file() and not jar_candidate.is_symlink():
-                register(DependencyKind.JAVA_LIB, partition, jar_candidate, f"{apk_rel} (uses-library)")
+                if is_core_framework_file(jar_candidate.name):
+                    core_warnings.append(
+                        f"{partition}/framework/{jar_candidate.name} reference via uses-library : framework OS coeur protege (ne pas ecraser)."
+                    )
+                else:
+                    register(DependencyKind.JAVA_LIB, partition, jar_candidate, f"{apk_rel} (uses-library)")
                 break
 
     # 4. Matching metadata, permissions, sysconfig, init, VINTF, SELinux, public.libraries, camera/device configs
@@ -581,17 +619,60 @@ def resolve_dependency_report(
             companion_targets.append((manual, "manuel"))
             seen_companion_rel.add(manual.relative_path)
 
-    # Pull MIUI/HyperOS framework resource APKs when porting a MIUI/Xiaomi Camera app
-    if is_camera and any(t in f"{pkg} {stem}" for t in ("miui", "xiaomi", "hyperos", "leica")):
-        for partition in project.partitions:
-            fw_dir = normalize_partition_root(project, partition) / "framework"
-            if not fw_dir.is_dir():
+    # Collect additive framework APKs/JARs referenced in DEX or belonging to MIUI/Xiaomi Camera layer
+    is_miui_camera = is_camera and any(t in f"{pkg} {stem}" for t in ("miui", "xiaomi", "hyperos", "leica"))
+    if progress_cb:
+        progress_cb("Verification de la couche framework/*.apk et *.jar...")
+
+    fw_candidates: list[tuple[str, Path, str]] = []
+    for partition in project.partitions:
+        if partition not in FRAMEWORK_PARTITIONS:
+            continue
+        fw_dir = normalize_partition_root(project, partition) / "framework"
+        if not fw_dir.is_dir():
+            continue
+        for entry in sorted(fw_dir.iterdir()):
+            if not entry.is_file() or entry.is_symlink():
                 continue
-            for fw_apk_name in _MIUI_FRAMEWORK_APKS:
-                fw_apk = fw_dir / fw_apk_name
-                if fw_apk.is_file() and not fw_apk.is_symlink():
-                    fw_rel = register(DependencyKind.APK, partition, fw_apk, f"{apk_rel} (miui-framework-res)")
-                    sibling_apks.append(fw_rel)
+            suf = entry.suffix.lower()
+            if suf in (".apk", ".jar") and not is_core_framework_file(entry.name):
+                fw_candidates.append((partition, entry, suf))
+
+    # Fast byte scan of classes*.dex in main + split archives for MIUI/Xiaomi/framework stems
+    dex_needles = [(entry.stem.encode("utf-8"), entry.stem.lower()) for _, entry, _ in fw_candidates if len(entry.stem) >= 5]
+    has_miui_dex_sig = False
+    for archive_path, _ in apk_archives_to_inspect:
+        try:
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                for member in zf.infolist():
+                    if not (member.filename.startswith("classes") and member.filename.endswith(".dex")):
+                        continue
+                    if member.file_size > _MAX_DEX_SCAN_BYTES:
+                        continue
+                    blob = zf.read(member)
+                    if not has_miui_dex_sig and any(sig in blob for sig in _DEX_FW_SIGNATURES):
+                        has_miui_dex_sig = True
+                    for needle, stem_low in dex_needles:
+                        if stem_low not in dex_fw_refs and needle in blob:
+                            dex_fw_refs.add(stem_low)
+        except (zipfile.BadZipFile, OSError):
+            pass
+
+    for fw_part, fw_path, suf in fw_candidates:
+        low_name = fw_path.name.lower()
+        stem_low = fw_path.stem.lower()
+        in_dex = stem_low in dex_fw_refs
+        is_miui_fw_apk = suf == ".apk" and low_name in _MIUI_FRAMEWORK_APKS and (is_miui_camera or has_miui_dex_sig)
+        is_miui_fw_jar = suf == ".jar" and (
+            is_miui_camera and any(kw in low_name for kw in _MIUI_ADDITIVE_JAR_KEYWORDS)
+        )
+        if in_dex or is_miui_fw_apk or is_miui_fw_jar:
+            reason_tag = "dex-framework-ref" if in_dex else "miui-framework-additif"
+            if suf == ".apk":
+                fw_rel = register(DependencyKind.APK, fw_part, fw_path, f"{apk_rel} ({reason_tag})")
+                sibling_apks.append(fw_rel)
+            else:
+                register(DependencyKind.JAVA_LIB, fw_part, fw_path, f"{apk_rel} ({reason_tag})")
 
     # Resolve each companion APK's own splits, native libs, DT_NEEDED, XMLs, and overlays
     comp_queue: deque[tuple[Path, str, bool]] = deque()
@@ -603,6 +684,7 @@ def resolve_dependency_report(
             continue
         comp_rel = register(DependencyKind.APK, comp_apk.partition, comp_path, f"{apk_rel} ({reason})")
         sibling_apks.append(comp_rel)
+        resolved_companions.append(comp_apk)
 
         # Companion splits & adjacent libs
         comp_dir = comp_path.parent
@@ -712,6 +794,9 @@ def resolve_dependency_report(
         items=list(items.values()),
         unresolved_libs=sorted(unresolved),
         sibling_apks=sorted(set(sibling_apks)),
+        companion_apks=resolved_companions,
+        core_warnings=sorted(set(core_warnings)),
+        dex_framework_refs=sorted(dex_fw_refs),
     )
 
 

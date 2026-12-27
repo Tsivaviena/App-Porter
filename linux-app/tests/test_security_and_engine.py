@@ -13,15 +13,21 @@ from mioport.apk_extractor import (
     scan_apks,
 )
 from mioport.axml_parser import parse_axml_manifest
-from mioport.cli import main as cli_main
+from mioport.cli import build_real_companions, main as cli_main
 from mioport.cross_analyzer import cross_analyze
 from mioport.elf_reader import parse_elf_bytes, parse_elf_stream
 from mioport.env_diagnostic import run_full_environment_diagnostic
 from mioport.file_synthesizer import synthesize_companion_files
-from mioport.framework_analyzer import collect_vintf_interfaces, parse_build_prop
+from mioport.framework_analyzer import (
+    audit_framework_layer,
+    collect_framework_apks,
+    collect_vintf_interfaces,
+    is_core_framework_file,
+    parse_build_prop,
+)
 from mioport.magisk_builder import build_magisk_module
 from mioport.mio_sync import load_mio_project, lookup_fs_config, merge_fs_config_lines, parse_file_contexts, parse_fs_config
-from mioport.models import FsConfigEntry, PortAction
+from mioport.models import DependencyItem, DependencyKind, FsConfigEntry, PortAction
 from mioport.security import SecurityError, assert_safe_relative_path, safe_join, safe_shell_arg
 from mioport.target_injector import inject_into_target
 from mioport.xml_merger import merge_android_xml
@@ -431,6 +437,145 @@ class SecurityAndSyncTests(unittest.TestCase):
                 self.assertIn("system/system_ext/priv-app/CameraExt/CameraExt.apk", names)
                 self.assertIn("system/product/app/MiMediaEditor/MiMediaEditor.apk", names)
                 self.assertIn("system/system_ext/lib64/libext_cam.so", names)
+
+    def test_framework_apks_bootloop_guard_and_camera_anti_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src = base / "src"
+            tgt = base / "tgt"
+            bkp = base / "bkp"
+            out_zip = base / "MiuiCam-Safe.zip"
+
+            # Source ROM: core framework-res.apk & services.jar + additive miuisystem.apk, framework-ext-res.apk, miui-cameraopt.jar
+            src_fw = src / "system" / "framework"
+            src_fw.mkdir(parents=True)
+            (src_fw / "framework-res.apk").write_bytes(b"SRC_CORE_FW_RES")
+            (src_fw / "services.jar").write_bytes(b"SRC_CORE_SERVICES")
+            (src_fw / "miuisystem.apk").write_bytes(b"SRC_MIUI_SYS_APK")
+            (src_fw / "framework-ext-res.apk").write_bytes(b"SRC_EXT_RES_APK")
+            (src_fw / "miui-cameraopt.jar").write_bytes(b"SRC_CAMOPT_JAR")
+
+            (src / "system" / "build.prop").write_text(
+                "ro.build.version.sdk=35\nro.vndk.version=35\nro.product.mod_device=aurora_global\n"
+            )
+            (src / "vendor" / "etc" / "camera").mkdir(parents=True)
+            (src / "vendor" / "etc" / "camera" / "miui_sat.json").write_text("{}")
+            (src / "system_ext" / "lib64").mkdir(parents=True)
+            (src / "system_ext" / "lib64" / "libmialgoengine.so").write_bytes(
+                _build_minimal_elf64_arm64("libc.so", "libmialgoengine.so")
+            )
+
+            cam_dir = src / "product" / "priv-app" / "MiuiCamera"
+            gal_dir = src / "product" / "priv-app" / "MiuiGallery"
+            cam_dir.mkdir(parents=True)
+            gal_dir.mkdir(parents=True)
+            with zipfile.ZipFile(cam_dir / "MiuiCamera.apk", "w") as zf:
+                zf.writestr("AndroidManifest.xml", _build_minimal_axml("com.android.camera", "android.permission.CAMERA"))
+                zf.writestr("lib/arm64-v8a/libcamjni.so", _build_minimal_elf64_arm64("libmialgoengine.so", "libcamjni.so"))
+                zf.writestr("classes.dex", b"dex\n035\x00com.miui.gallery\x00miui-cameraopt\x00")
+            with zipfile.ZipFile(gal_dir / "MiuiGallery.apk", "w") as zf:
+                zf.writestr("AndroidManifest.xml", _build_minimal_axml("com.miui.gallery", "android.permission.READ_MEDIA_IMAGES"))
+
+            # Target ROM: different core framework-res.apk & services.jar + existing camera props CSV
+            tgt_fw = tgt / "system" / "framework"
+            tgt_fw.mkdir(parents=True)
+            (tgt_fw / "framework-res.apk").write_bytes(b"TGT_CORE_FW_RES")
+            (tgt_fw / "services.jar").write_bytes(b"TGT_CORE_SERVICES")
+            (tgt / "system" / "build.prop").write_text(
+                "ro.build.version.sdk=35\n"
+                "ro.vndk.version=35\n"
+                "persist.vendor.camera.privapp.list=org.lineageos.aperture\n"
+                "vendor.camera.aux.packagelist=org.lineageos.aperture\n"
+            )
+            (tgt / "config").mkdir(parents=True)
+
+            src_proj = load_mio_project(src)
+            tgt_proj = load_mio_project(tgt)
+
+            # 1. framework/*.apk scanning & core detection
+            fw_apks = collect_framework_apks(src_proj)
+            self.assertIn("system/framework/framework-res.apk", fw_apks)
+            self.assertIn("system/framework/miuisystem.apk", fw_apks)
+            self.assertTrue(is_core_framework_file("framework-res.apk"))
+            self.assertTrue(is_core_framework_file("services.jar"))
+            self.assertTrue(is_core_framework_file("boot-framework.jar"))
+            self.assertFalse(is_core_framework_file("miuisystem.apk"))
+            self.assertFalse(is_core_framework_file("framework-ext-res.apk"))
+            self.assertFalse(is_core_framework_file("miui-cameraopt.jar"))
+
+            apks = scan_apks(src_proj)
+            self.assertTrue(any(a.app_type == "framework" and a.name == "framework-res" for a in apks))
+            src_idx = build_project_index(src_proj, apks=apks)
+            # Core framework-res must NOT enter generic companion package map
+            self.assertNotIn("framework-res", src_idx.apks_by_package)
+
+            # 2. Audit framework layer
+            fw_audit = {e.filename: e for e in audit_framework_layer(src_proj, tgt_proj, {"miui-cameraopt"})}
+            self.assertEqual(fw_audit["framework-res.apk"].status, "core_warning_never_inject")
+            self.assertEqual(fw_audit["services.jar"].status, "core_warning_never_inject")
+            self.assertEqual(fw_audit["miuisystem.apk"].status, "missing_additive")
+            self.assertEqual(fw_audit["miui-cameraopt.jar"].status, "missing_additive")
+            self.assertTrue(fw_audit["miui-cameraopt.jar"].referenced_by_apk)
+
+            # 3. Diagnostic includes env-framework-apks
+            checks = {c.check_id: c for c in run_full_environment_diagnostic(src_proj, tgt_proj)}
+            self.assertIn("env-framework-apks", checks)
+            self.assertEqual(checks["env-framework-apks"].status, "critical")
+
+            # 4. Dependency extraction pulls additive framework APKs/JARs & never core files
+            cam_apk = next(a for a in apks if a.name == "MiuiCamera")
+            rep = resolve_dependency_report(src_proj, cam_apk, project_index=src_idx)
+            dep_paths = {d.relative_path for d in rep.items}
+            self.assertIn("system/framework/miuisystem.apk", dep_paths)
+            self.assertIn("system/framework/framework-ext-res.apk", dep_paths)
+            self.assertIn("system/framework/miui-cameraopt.jar", dep_paths)
+            self.assertNotIn("system/framework/framework-res.apk", dep_paths)
+            self.assertNotIn("system/framework/services.jar", dep_paths)
+
+            # 5. Even if a user explicitly analyzes framework-res.apk, cross_analyze marks MANUAL_REVIEW and Magisk/Target refuse injection!
+            forced_core = DependencyItem(
+                kind=DependencyKind.APK,
+                partition="system",
+                relative_path="system/framework/framework-res.apk",
+                size_bytes=15,
+                sha256="deadbeef",
+            )
+            analysis = cross_analyze(src_proj, tgt_proj, rep.items + [forced_core])
+            fw_res_item = next(a for a in analysis if a.dependency.relative_path.endswith("framework-res.apk"))
+            self.assertEqual(fw_res_item.action, PortAction.MANUAL_REVIEW)
+            self.assertEqual(fw_res_item.risk, "critical")
+
+            # 6. Anti-crash companion bundle: CSV merge, linker exposure, companion privapp-permissions, CAMERA_PORT_REPORT.md
+            companions = build_real_companions(src_proj, tgt_proj, cam_apk, include_init_rc=True, report=rep)
+            by_rel = {c.relative_path: c.content for c in companions}
+            self.assertIn("system.prop", by_rel)
+            self.assertIn("persist.vendor.camera.privapp.list=org.lineageos.aperture,com.android.camera", by_rel["system.prop"])
+            self.assertIn("vendor.camera.aux.packagelist=org.lineageos.aperture,com.android.camera", by_rel["system.prop"])
+            self.assertIn("ro.product.mod_device=aurora_global", by_rel["system.prop"])
+            self.assertIn("system_ext/etc/public.libraries-mioport.txt", by_rel)
+            self.assertIn("libmialgoengine.so", by_rel["system_ext/etc/public.libraries-mioport.txt"])
+            perm_xml = by_rel["system_ext/etc/permissions/privapp-permissions-com.android.camera.xml"]
+            self.assertIn('package="com.android.camera"', perm_xml)
+            self.assertIn('package="com.miui.gallery"', perm_xml)
+            self.assertIn("CAMERA_PORT_REPORT.md", by_rel)
+            self.assertIn("miui_sat.json", by_rel["CAMERA_PORT_REPORT.md"])
+            self.assertIn("hal_camera_default", by_rel["sepolicy.rule"])
+
+            # 7. Magisk ZIP excludes framework-res.apk, includes additive framework & puts CAMERA_PORT_REPORT.md at ZIP root
+            build_magisk_module("mioport_cam_safe", "MioPort Cam Safe", "Test", analysis, out_zip, companion_files=companions)
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertNotIn("system/framework/framework-res.apk", names)
+                self.assertIn("system/framework/miuisystem.apk", names)
+                self.assertIn("system/framework/framework-ext-res.apk", names)
+                self.assertIn("system/framework/miui-cameraopt.jar", names)
+                self.assertIn("CAMERA_PORT_REPORT.md", names)
+                self.assertNotIn("system/CAMERA_PORT_REPORT.md", names)
+
+            # 8. Target injection also refuses overwriting target framework-res.apk & places report in config/
+            inject_into_target(tgt_proj, analysis, bkp, companion_files=companions)
+            self.assertEqual((tgt_fw / "framework-res.apk").read_bytes(), b"TGT_CORE_FW_RES")
+            self.assertTrue((tgt / "config" / "mioport_CAMERA_PORT_REPORT.md").is_file())
 
     def test_strictly_offline_no_network_imports(self) -> None:
         src_dir = Path(__file__).resolve().parent.parent / "src" / "mioport"

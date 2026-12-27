@@ -3,12 +3,15 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 
 from .framework_analyzer import (
+    audit_framework_layer,
     collect_apex_names,
     collect_device_features,
+    collect_framework_apks,
     collect_framework_jars,
     collect_project_props,
     collect_public_libraries,
     collect_vintf_interfaces,
+    is_core_framework_file,
 )
 from .models import ApkEntry, MioProject
 
@@ -67,27 +70,60 @@ def run_full_environment_diagnostic(
         )
     )
 
-    # 2. Framework JARs
+    # 2. Framework APKs & JARs (separating core OS bootloop risks from additive MIUI/OEM layers)
+    fw_audit = audit_framework_layer(source, target)
+    src_fw_apks = collect_framework_apks(source)
+    tgt_fw_apks = collect_framework_apks(target)
+    core_apk_warns = [e.filename for e in fw_audit if e.kind == "apk" and e.status == "core_warning_never_inject"]
+    additive_apk_gaps = [e.filename for e in fw_audit if e.kind == "apk" and e.status in ("missing_additive", "diff_additive")]
+    if core_apk_warns:
+        fw_apk_status = "critical"
+        fw_apk_detail = (
+            f"NE JAMAIS ECRASER (bootloop) : {', '.join(core_apk_warns[:4])}."
+            + (f" | Additifs MIUI/OEM a verifier : {', '.join(additive_apk_gaps[:4])}" if additive_apk_gaps else "")
+        )
+    elif additive_apk_gaps:
+        fw_apk_status = "warn"
+        fw_apk_detail = f"APKs framework additifs absents/differents : {', '.join(additive_apk_gaps[:6])}"
+    else:
+        fw_apk_status = "ok"
+        fw_apk_detail = "Couche framework/*.apk alignee."
+    checks.append(
+        DiagnosticCheck(
+            check_id="env-framework-apks",
+            domain="framework",
+            status=fw_apk_status,
+            title="APKs dans framework/ (framework-res, miuisystem, etc.)",
+            source_value=f"{len(src_fw_apks)} APKs",
+            target_value=f"{len(tgt_fw_apks)} APKs ({len(additive_apk_gaps)} additifs, {len(core_apk_warns)} coeur)",
+            detail=fw_apk_detail,
+            suggested_file="CAMERA_PORT_REPORT.md" if (core_apk_warns or additive_apk_gaps) else None,
+        )
+    )
+
     src_jars = {p.split("/")[-1] for p in collect_framework_jars(source)}
     tgt_jars = {p.split("/")[-1] for p in collect_framework_jars(target)}
     missing_jars = sorted(src_jars - tgt_jars)
+    core_jar_warns = [e.filename for e in fw_audit if e.kind == "jar" and e.status == "core_warning_never_inject"]
     if apk and apk.uses_libraries:
         needed_missing = [j for j in apk.uses_libraries if f"{j}.jar" in missing_jars or j in missing_jars]
     else:
-        needed_missing = missing_jars[:8]
+        needed_missing = [j for j in missing_jars if not is_core_framework_file(j)][:8]
+    jar_status = "critical" if (needed_missing or core_jar_warns) else "ok"
+    jar_detail_parts = []
+    if needed_missing:
+        jar_detail_parts.append(f"JAR additifs absents : {', '.join(needed_missing[:6])}")
+    if core_jar_warns:
+        jar_detail_parts.append(f"JAR coeur proteges (ne pas ecraser) : {', '.join(core_jar_warns[:4])}")
     checks.append(
         DiagnosticCheck(
             check_id="env-framework-jars",
             domain="framework",
-            status="ok" if not needed_missing else "critical",
+            status=jar_status,
             title="JAR framework externes (BOOTCLASSPATH / uses-library)",
             source_value=f"{len(src_jars)} JARs",
             target_value=f"{len(tgt_jars)} JARs ({len(missing_jars)} absents)",
-            detail=(
-                "Tous les JAR requis sont presents."
-                if not needed_missing
-                else f"Absents dans la cible : {', '.join(needed_missing[:6])}"
-            ),
+            detail=" | ".join(jar_detail_parts) if jar_detail_parts else "Tous les JAR requis sont presents.",
             suggested_file="sysconfig/mioport-hiddenapi.xml" if needed_missing else None,
         )
     )

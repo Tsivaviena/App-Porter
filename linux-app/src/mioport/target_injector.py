@@ -68,6 +68,7 @@ def inject_into_target(
             PortAction.SKIP_IDENTICAL,
             PortAction.STRIP_OAT,
             PortAction.CONFLICT_VENDOR,
+            PortAction.MANUAL_REVIEW,
         ):
             continue
 
@@ -106,7 +107,7 @@ def inject_into_target(
 
     for cf in companion_files or []:
         clean_rel = assert_safe_relative_path(cf.relative_path)
-        if clean_rel in ("sepolicy.rule", "system.prop"):
+        if clean_rel in ("sepolicy.rule", "system.prop") or ("/" not in clean_rel and clean_rel.lower().endswith(".md")):
             dest_rel = f"config/mioport_{clean_rel}"
             dest = safe_join(target.root, dest_rel)
         else:

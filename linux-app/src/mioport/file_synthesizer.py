@@ -35,6 +35,9 @@ def synthesize_companion_files(
     public_libs: list[str] | None = None,
     hal_interfaces: list[str] | None = None,
     include_init_rc: bool = False,
+    companion_permissions: dict[str, list[str]] | None = None,
+    extra_sepolicy_rules: list[str] | None = None,
+    report_markdown: str | None = None,
 ) -> list[CompanionFile]:
     """Generate mandatory companion files with XML escaping and real permission filtering."""
     clean_pkg = _clean_single_line(package_name)
@@ -52,37 +55,49 @@ def synthesize_companion_files(
     else:
         perms = sorted({p.strip() for p in missing_permissions if p.strip()})
 
+    comp_blocks: list[tuple[str, list[str]]] = []
     if perms:
+        comp_blocks.append((clean_pkg, perms))
+    for c_pkg, c_perms in sorted((companion_permissions or {}).items()):
+        c_clean_pkg = _clean_single_line(c_pkg)
+        cleaned = sorted({_clean_single_line(p) for p in c_perms if _clean_single_line(p)})
+        if c_clean_pkg and c_clean_pkg != clean_pkg and cleaned:
+            comp_blocks.append((c_clean_pkg, cleaned))
+
+    if comp_blocks:
         perm_lines = [
             '<?xml version="1.0" encoding="utf-8"?>',
             "<permissions>",
-            f"    <privapp-permissions package={quoteattr(clean_pkg)}>",
         ]
-        for p in perms:
-            perm_lines.append(f"        <permission name={quoteattr(_clean_single_line(p))}/>")
-        perm_lines.extend(["    </privapp-permissions>", "</permissions>", ""])
+        for blk_pkg, blk_perms in comp_blocks:
+            perm_lines.append(f"    <privapp-permissions package={quoteattr(blk_pkg)}>")
+            for p in blk_perms:
+                perm_lines.append(f"        <permission name={quoteattr(_clean_single_line(p))}/>")
+            perm_lines.append("    </privapp-permissions>")
+        perm_lines.extend(["</permissions>", ""])
         files.append(
             CompanionFile(
                 relative_path=f"system_ext/etc/permissions/privapp-permissions-{safe_pkg}.xml",
                 content="\n".join(perm_lines),
-                purpose="Allowlist des permissions privilegiees Android 9+",
+                purpose="Allowlist des permissions privilegiees Android 9+ (APK + compagnons)",
             )
         )
 
-    sysconfig_content = "\n".join(
-        [
-            '<?xml version="1.0" encoding="utf-8"?>',
-            "<config>",
-            f"    <hidden-api-whitelisted-app package={quoteattr(clean_pkg)}/>",
-            f"    <allow-in-power-save package={quoteattr(clean_pkg)}/>",
-            "</config>",
-            "",
-        ]
-    )
+    sysconfig_lines = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        "<config>",
+        f"    <hidden-api-whitelisted-app package={quoteattr(clean_pkg)}/>",
+        f"    <allow-in-power-save package={quoteattr(clean_pkg)}/>",
+    ]
+    for c_pkg in sorted((companion_permissions or {}).keys()):
+        c_clean_pkg = _clean_single_line(c_pkg)
+        if c_clean_pkg and c_clean_pkg != clean_pkg:
+            sysconfig_lines.append(f"    <hidden-api-whitelisted-app package={quoteattr(c_clean_pkg)}/>")
+    sysconfig_lines.extend(["</config>", ""])
     files.append(
         CompanionFile(
             relative_path=f"product/etc/sysconfig/{safe_pkg}-hiddenapi.xml",
-            content=sysconfig_content,
+            content="\n".join(sysconfig_lines),
             purpose="Exemption hiddenapi et economie d'energie",
         )
     )
@@ -92,6 +107,12 @@ def synthesize_companion_files(
         "allow priv_app vendor_file file { read open getattr map execute }",
         "allow system_app vendor_configs_file file { read open getattr }",
     ]
+    seen_rules = set(sepolicy_lines)
+    for rule in extra_sepolicy_rules or []:
+        r_clean = _clean_single_line(rule)
+        if r_clean and r_clean not in seen_rules:
+            sepolicy_lines.append(r_clean)
+            seen_rules.add(r_clean)
     for hal in hal_interfaces or []:
         sepolicy_lines.append(f"# Verification HAL : {_clean_single_line(hal)}")
     files.append(
@@ -113,7 +134,7 @@ def synthesize_companion_files(
             CompanionFile(
                 relative_path="system.prop",
                 content="\n".join(prop_lines) + "\n",
-                purpose="Proprietes systeme manquantes (ro.* / persist.*)",
+                purpose="Proprietes systeme manquantes / fusionnees (ro.* / persist.*)",
             )
         )
 
@@ -123,7 +144,7 @@ def synthesize_companion_files(
             lib_lines = [f"# Exposition linker namespace pour {clean_name}"] + cleaned_libs
             files.append(
                 CompanionFile(
-                    relative_path=f"system_ext/etc/public.libraries-{safe_pkg}.txt",
+                    relative_path="system_ext/etc/public.libraries-mioport.txt",
                     content="\n".join(lib_lines) + "\n",
                     purpose="Exposition explicite des libs .so a travers le linker",
                 )
@@ -143,6 +164,17 @@ def synthesize_companion_files(
                 relative_path=f"system_ext/etc/init/init.mioport.{safe_pkg}.rc",
                 content=rc_content,
                 purpose="Trigger init.rc d'environnement",
+            )
+        )
+
+    if report_markdown:
+        files.append(
+            CompanionFile(
+                relative_path="CAMERA_PORT_REPORT.md",
+                content=report_markdown,
+                mode="0644",
+                selinux_context="u:object_r:system_file:s0",
+                purpose="Rapport anti-crash portage Camera / Framework",
             )
         )
 

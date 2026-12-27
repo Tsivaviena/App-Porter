@@ -15,6 +15,7 @@ from .cli import build_real_companions
 from .cross_analyzer import cross_analyze
 from .env_diagnostic import DiagnosticCheck, run_full_environment_diagnostic
 from .file_synthesizer import CompanionFile
+from .framework_analyzer import is_core_framework_file
 from .logger import AuditLogger
 from .magisk_builder import build_magisk_module
 from .mio_sync import load_mio_project
@@ -806,7 +807,16 @@ def launch() -> None:
                 if q and not (q in apk.name.lower() or q in apk.package_name.lower() or q in apk.relative_path.lower()):
                     continue
                 abi_txt = f" • {'/'.join(apk.abis)}" if apk.abis else ""
-                item = QListWidgetItem(f"{apk.name}\n{apk.package_name}  [{apk.partition}/{apk.app_type}{abi_txt}]")
+                is_core_fw = apk.app_type == "framework" and is_core_framework_file(apk.relative_path)
+                prefix = "⚠ " if is_core_fw else ""
+                tag_extra = " • COEUR OS" if is_core_fw else ""
+                item = QListWidgetItem(
+                    f"{prefix}{apk.name}\n{apk.package_name}  [{apk.partition}/{apk.app_type}{tag_extra}{abi_txt}]"
+                )
+                if is_core_fw:
+                    item.setForeground(QColor("#fca5a5"))
+                elif apk.app_type == "framework":
+                    item.setForeground(QColor("#93c5fd"))
                 item.setData(Qt.ItemDataRole.UserRole, apk.relative_path)
                 item.setToolTip(f"{apk.relative_path} ({_fmt_size(apk.size_bytes)})")
                 self.apk_list.addItem(item)
@@ -898,7 +908,7 @@ def launch() -> None:
                 rep = resolve_dependency_report(src, apk, project_index=src_idx, progress_cb=emit, extra_apks=extras)
                 cross = cross_analyze(src, tgt, rep.items, target_index=tgt_idx) if tgt else []
                 comps = (
-                    build_real_companions(src, tgt, apk, include_init_rc=True)
+                    build_real_companions(src, tgt, apk, include_init_rc=True, report=rep)
                     if (want_synth and tgt is not None)
                     else []
                 )
@@ -915,7 +925,7 @@ def launch() -> None:
                 self._append_log(
                     "INFO",
                     "EXTRACT",
-                    f"{apk.name} : {len(rep.items)} fichiers resolus ({len(rep.sibling_apks)} APKs compagnons/splits, {len(rep.unresolved_libs)} non resolues)",
+                    f"{apk.name} : {len(rep.items)} fichiers resolus ({len(rep.sibling_apks)} APKs compagnons/splits, {len(rep.unresolved_libs)} non resolues, {len(rep.core_warnings)} alertes coeur)",
                     apk.relative_path,
                 )
                 self._refresh_action_states()
@@ -943,12 +953,21 @@ def launch() -> None:
             self.pill_size.setText(f"Volume : {_fmt_size(total_size)}")
             self.pill_risk.setText(f"Conflits vendor : {vendor_conflicts}")
 
+            alerts: list[str] = []
+            manual_core = [a.dependency.relative_path for a in cross if a.action == PortAction.MANUAL_REVIEW]
+            if rep.core_warnings or manual_core:
+                core_count = len(set(rep.core_warnings) | set(manual_core))
+                alerts.append(
+                    f"🛡 Protection anti-bootloop : {core_count} alerte(s) framework OS coeur (exclus de Magisk et de l'injection cible)."
+                )
             if rep.unresolved_libs:
                 shown = ", ".join(rep.unresolved_libs[:10])
                 more = f" (+{len(rep.unresolved_libs) - 10})" if len(rep.unresolved_libs) > 10 else ""
-                self.unresolved_banner.setText(
+                alerts.append(
                     f"⚠ Bibliotheques DT_NEEDED introuvables dans la source ({len(rep.unresolved_libs)}) : {shown}{more}"
                 )
+            if alerts:
+                self.unresolved_banner.setText("\n".join(alerts))
                 self.unresolved_banner.setVisible(True)
             else:
                 self.unresolved_banner.setVisible(False)
@@ -1014,7 +1033,11 @@ def launch() -> None:
             if self.selected_apk and self.source_project and self.target_project:
                 if self.synth_check.isChecked():
                     self.companions = build_real_companions(
-                        self.source_project, self.target_project, self.selected_apk, include_init_rc=True
+                        self.source_project,
+                        self.target_project,
+                        self.selected_apk,
+                        include_init_rc=True,
+                        report=self.report,
                     )
                 else:
                     self.companions = []
