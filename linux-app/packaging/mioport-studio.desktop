@@ -9,3 +9,4 @@ Terminal=false
 Categories=Development;Utility;System;
 Keywords=android;apk;magisk;miokitchen;rom;porting;
 StartupNotify=true
+StartupWMClass=mioport-studio

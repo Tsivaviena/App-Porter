@@ -45,9 +45,9 @@ cp "${ROOT_DIR}/README.md" "${BUILD_DIR}/usr/share/doc/${PKG_NAME}/README.md"
 cp "${ROOT_DIR}/packaging/mioport-studio.desktop" "${BUILD_DIR}/usr/share/applications/mioport-studio.desktop"
 cp "${ROOT_DIR}/packaging/mioport-studio.svg" "${BUILD_DIR}/usr/share/icons/hicolor/scalable/apps/mioport-studio.svg"
 
-# Optionally bundle trimmed offline GUI/runtime wheels (PyQt6 + pyelftools) inside /opt/mioport-studio/vendor
+# Optionally bundle trimmed offline GUI/runtime wheels (PyQt6 + multi-Python sip + pyelftools) inside /opt/mioport-studio/vendor
 if [ "${BUNDLE_DEPS}" -eq 1 ]; then
-  echo "Embarquement des dependances offline (PyQt6 allege + pyelftools)..."
+  echo "Embarquement des dependances offline (PyQt6 allege + PyQt6-sip 3.11-3.14 + pyelftools)..."
   python3 -m pip install \
     --target "${VENDOR_DIR}" \
     --only-binary=:all: \
@@ -55,6 +55,34 @@ if [ "${BUNDLE_DEPS}" -eq 1 ]; then
     --upgrade \
     "PyQt6>=6.6.0,<6.9.0" \
     "pyelftools>=0.31"
+
+  # Add tiny PyQt6-sip binary extensions (~60 KB each) for Python 3.11, 3.12, 3.13, 3.14
+  # so the single .deb works on Debian 12 (3.11), Ubuntu 24.04 (3.12), Ubuntu 25.04/25.10 (3.13), and 26.04 (3.14).
+  TMP_SIP="$(mktemp -d)"
+  for pyver in 3.11 3.12 3.13 3.14; do
+    echo "Verification PyQt6-sip pour Python ${pyver}..."
+    if python3 -m pip download \
+      --dest "${TMP_SIP}" \
+      --no-deps \
+      --only-binary=:all: \
+      --platform manylinux1_x86_64 \
+      --platform manylinux2014_x86_64 \
+      --platform manylinux_2_17_x86_64 \
+      --platform manylinux_2_28_x86_64 \
+      --platform manylinux_2_34_x86_64 \
+      --python-version "${pyver}" \
+      --implementation cp \
+      "PyQt6-sip>=13.8,<14" >/dev/null 2>&1; then
+      echo "  OK: PyQt6-sip cp${pyver}"
+    else
+      echo "  Ignore: pas de wheel manylinux PyQt6-sip pour Python ${pyver}"
+    fi
+  done
+  for whl in "${TMP_SIP}"/PyQt6_sip-*.whl "${TMP_SIP}"/pyqt6_sip-*.whl; do
+    [ -f "$whl" ] || continue
+    python3 -c "import zipfile, sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$whl" "${VENDOR_DIR}"
+  done
+  rm -rf "${TMP_SIP}"
 
   # Remove unused heavy PyQt6 bindings, stubs, headers, and translations
   if [ -d "${VENDOR_DIR}/PyQt6" ]; then
@@ -71,13 +99,13 @@ if [ "${BUNDLE_DEPS}" -eq 1 ]; then
     rm -rf "${VENDOR_DIR}/PyQt6/bindings" "${VENDOR_DIR}/PyQt6/uic" "${VENDOR_DIR}/PyQt6/lupdate"
     if [ -d "${VENDOR_DIR}/PyQt6/Qt6" ]; then
       rm -rf "${VENDOR_DIR}/PyQt6/Qt6/translations" "${VENDOR_DIR}/PyQt6/Qt6/qml" "${VENDOR_DIR}/PyQt6/Qt6/libexec"
-      # Keep only essential Qt6 plugins (platforms/xcb + offscreen + wayland if present + xcbglintegrations + platformthemes)
+      # Keep essential Qt6 plugins for BOTH X11/XCB and Wayland desktops (Ubuntu 24.04 / 25.10+)
       if [ -d "${VENDOR_DIR}/PyQt6/Qt6/plugins" ]; then
         for pdir in "${VENDOR_DIR}/PyQt6/Qt6/plugins"/*; do
           [ -d "$pdir" ] || continue
           pname="$(basename "$pdir")"
           case "$pname" in
-            platforms|xcbglintegrations|platformthemes|platforminputcontexts|imageformats)
+            platforms|xcbglintegrations|wayland-decoration-client|wayland-graphics-integration-client|wayland-shell-integration|platformthemes|platforminputcontexts|imageformats)
               ;;
             *)
               rm -rf "$pdir"
@@ -145,6 +173,9 @@ PYEOF
     fi
   fi
 
+  echo "Extensions PyQt6-sip embarquees :"
+  ls -1 "${VENDOR_DIR}/PyQt6"/sip*.so 2>/dev/null || true
+
   # Clean caches & dist-info bloat
   find "${VENDOR_DIR}" -type d \( -name '__pycache__' -o -name 'bin' \) -exec rm -rf {} + 2>/dev/null || true
   find "${VENDOR_DIR}" -type f -name '*.py[co]' -delete
@@ -160,6 +191,35 @@ EOF
 cat > "${BUILD_DIR}/usr/bin/mioport-gui" << 'EOF'
 #!/usr/bin/env bash
 export PYTHONPATH="/opt/mioport-studio/src:/opt/mioport-studio/vendor${PYTHONPATH:+:$PYTHONPATH}"
+QT_LIB_DIR="/opt/mioport-studio/vendor/PyQt6/Qt6/lib"
+QT_PLUGIN_DIR="/opt/mioport-studio/vendor/PyQt6/Qt6/plugins"
+if [ -d "$QT_LIB_DIR" ]; then
+  export LD_LIBRARY_PATH="${QT_LIB_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if [ -d "$QT_PLUGIN_DIR" ]; then
+  export QT_PLUGIN_PATH="${QT_PLUGIN_DIR}${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+fi
+if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -z "${QT_QPA_PLATFORM:-}" ]; then
+  export QT_QPA_PLATFORM="wayland;xcb"
+fi
+
+# When launched from the desktop menu (no TTY), log stderr and show an alert on failure
+if [ ! -t 2 ]; then
+  LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/mioport-studio"
+  mkdir -p "$LOG_DIR" 2>/dev/null || true
+  LOG_FILE="${LOG_DIR}/launch.log"
+  if ! python3 -m mioport.gui "$@" >"$LOG_FILE" 2>&1; then
+    ERR_MSG="$(tail -n 12 "$LOG_FILE" 2>/dev/null || echo "Erreur au lancement de MioPort Studio.")"
+    if command -v zenity >/dev/null 2>&1; then
+      zenity --error --no-markup --title="MioPort Studio" --text="Impossible de demarrer l'interface graphique :\n\n${ERR_MSG}\n\nJournal : ${LOG_FILE}" 2>/dev/null || true
+    elif command -v notify-send >/dev/null 2>&1; then
+      notify-send -u critical "MioPort Studio" "Echec au lancement. Consultez ${LOG_FILE}" 2>/dev/null || true
+    fi
+    exit 1
+  fi
+  exit 0
+fi
+
 exec python3 -m mioport.gui "$@"
 EOF
 

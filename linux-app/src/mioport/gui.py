@@ -283,6 +283,7 @@ def launch() -> None:
                 self._show_error("Erreur Export Logs", exc)
 
     app = QApplication(sys.argv)
+    app.setDesktopFileName("mioport-studio")
     win = MioPortWindow()
     win.show()
     sys.exit(app.exec())
